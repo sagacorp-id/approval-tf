@@ -13,7 +13,7 @@
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="icon" href="icons/icon-192.png" sizes="192x192" type="image/png">
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
-<meta name="tf-build" content="20261122180109">
+<meta name="tf-build" content="20261202233921">
 <title>Dashboard Form Approval TF — Internasional Komputer Karanganyar</title>
 <style>
 :root{
@@ -630,14 +630,14 @@ details.old .cl{margin-top:12px}
     </div>
   </section>
 </div>
-<footer class="ver"><div class="vline"><span>Dashboard Form Approval TF</span><b id="verTag">v1.2</b><span>Internasional Komputer Karanganyar</span></div>
+<footer class="ver"><div class="vline"><span>Dashboard Form Approval TF</span><b id="verTag">v1.2.2</b><span>Internasional Komputer Karanganyar</span></div>
   <div class="sig" title="SG"><span class="sgn">SG</span><svg class="swash" viewBox="0 0 120 18" preserveAspectRatio="none"><path d="M3 12 C 25 3, 55 17, 78 9 S 108 4, 117 7"/></svg></div></footer>
 <div class="toast" id="toast"></div>
 <div class="ctip" id="ctip"></div>
 <div class="modal" id="modal"><div class="mbox"><div class="mic" id="mIc"></div><h3 id="mTitle"></h3><div class="mbody" id="mBody"></div>
   <div class="btns" style="justify-content:center" id="mBtns"></div></div></div>
 
-<script src="config.js?v=20261122180109"></script>
+<script src="config.js?v=20261202233921"></script>
 <script>/* Lapisan standalone: dipakai hanya jika halaman TIDAK berjalan di dalam Claude.
    Menyediakan window.claude.use('db' | 'sample') dengan backend Google Apps Script + Google Sheet + Gemini. */
 (function(){
@@ -1556,6 +1556,30 @@ function applyList(p){
   var got=['Keterangan']; if(p.total!=null) got.unshift('Nominal '+rp(p.total)); if(hasOrder&&p.people.length) got.push('Karyawan yang Order');
   note('#readNote','✓ Terisi: '+got.join(', ')+' ('+p.items+' item). '+(p.warn?p.warn:'Total cocok dengan jumlah item.')+supMsg,p.warn?'wrn':'ok');
 }
+/* Mode cadangan: server AI penuh, yang datang hanya teks hasil OCR. Isi sebisanya, sisanya manual. */
+function ocrMoney(x){ x=String(x).replace(/[^\d.,]/g,'').replace(/[.,]\d{2}$/,''); if(/^\d{1,3}(,\d{3})+$/.test(x)) x=x.replace(/,/g,''); return parseMoney(x) }
+function applyOcr(text,why,raw){
+  text=text.replace(/\r/g,'').replace(/[ \t]+/g,' ').replace(/\n{3,}/g,'\n\n').trim();
+  var got=[], has=function(k){return cur.fields.some(function(f){return f.k===k})};
+  if(!raw) $('#raw').value=text;
+  if(looksList(text)){ var p=parseList(text);
+    if(p.items){ vals.ket=p.ket; got.push('Keterangan ('+p.items+' item)'); if(p.total!=null){ vals.nominal=String(p.total); got.push('Nominal '+rp(p.total)) }
+      if(has('order')&&p.people.length){ vals.order=p.people.join(', '); got.push('Karyawan yang Order') } } }
+  if(!vals.nominal){ var best=null;
+    text.split('\n').forEach(function(l){ var m=l.match(/(grand\s*total|total\s*(bayar|tagihan|harga|akhir)?|jumlah\s*(bayar|total)?|amount)\D{0,14}((?:rp\.?\s*)?[\d][\d.,]{2,})/i);
+      if(m){ var n=ocrMoney(m[4]); if(n!=null&&n>=1000&&(/grand|bayar|tagihan|akhir/i.test(m[1])||best==null||n>=best)) best=n } });
+    if(best!=null){ vals.nominal=String(best); got.push('Nominal '+rp(best)) } }
+  if(has('nota')&&!vals.nota){ var mn=text.match(/(?:no(?:mor)?\.?\s*(?:nota|faktur|invoice|inv|transaksi)|invoice\s*(?:no|#)|faktur\s*(?:no|#)?)\s*[:#.]?\s*([A-Z0-9][A-Z0-9\/\-.]{3,})/i);
+    if(mn){ vals.nota=upper(mn[1]); got.push('Nomor Nota') } }
+  var supF=cur.fields.filter(function(f){return f.tag})[0];
+  if(supF&&supF.k!=='platform'&&!vals[supF.k]){ var hb=findBookInText(text+' '+(raw||'')); if(hb){ vals[supF.k]=hb.nama; got.push(supF.l+' (Buku Rekening)'); rekLookup(false) } }
+  if(has('rek')&&!vals.rek){ var mr=text.match(/\b(BCA|BRI|BNI|MANDIRI|BSI|CIMB(?:\s*NIAGA)?|PERMATA|DANAMON|BTN|JAGO|SEABANK)\b[^\n\d]{0,24}([\d][\d .\-]{7,20}\d)(?:[^\n]{0,6}(?:a\.?\s*\/?n\.?|atas\s*nama)\s*:?\s*([A-Za-z .]{3,40}))?/i);
+    if(mr){ vals.rek=upper(mr[1]+' '+mr[2].replace(/[ .\-]/g,'')+(mr[3]?' - '+mr[3]:'')); rekAuto=false; got.push('No Rekening') } }
+  listWarn=''; buildForm(); render();
+  note('#readNote','<b>Mode cadangan (OCR).</b> Server AI gratis sedang penuh atau kuotanya habis'+(why?' ('+esc(why)+')':'')+', jadi foto dibaca sebagai teks saja. '+
+    (got.length?'Terisi: '+esc(got.join(', '))+'. ':'Belum ada kolom yang bisa diisi otomatis. ')+
+    (raw?'':'Teks hasil baca ada di kotak teks di atas. ')+'<b>Periksa dan lengkapi sisanya secara manual.</b>','wrn',true);
+}
 $('#readBtn').onclick=async function(){
   var raw=$('#raw').value.trim();
   if(!imgs.length && !raw) return toast('Tambahkan foto atau tempel teks dulu','!');
@@ -1583,6 +1607,7 @@ $('#readBtn').onclick=async function(){
     var res=await smp(p,opts), txt=(res&&res.text)||'', m=txt.match(/\{[\s\S]*\}/);
     if(!m) throw new Error('jawaban tidak terbaca');
     var o=JSON.parse(m[0]), got=[], skipped=[];
+    if(o._ocr){ applyOcr(String(o._ocr),String(o._why||''),raw); btn.disabled=false; btn.innerHTML=old; drawThumbs(false); return }
     cur.fields.forEach(function(f){ if(f.t===C) return; var v=o[f.k]; if(v==null||v==='') return;
       if(f.t===T && isOurStore(v)){ skipped.push(f.l); return; }
       if(f.k==='user' && o.rek && keyName(o.rek).indexOf(keyName(v))>-1){ skipped.push(f.l); return; }
@@ -1917,8 +1942,12 @@ function drawChart(){
 
 /* ================= VERSI & CATATAN PEMBARUAN =================
    Tambahkan entri BARU di paling atas setiap kali ada pembaruan. */
-var APP_VERSION='1.2';
+var APP_VERSION='1.2.2';
 var CHANGELOG=[
+ {v:'1.2.2',tgl:'3 Desember 2026',judul:'Baca foto lebih tahan gangguan',items:[
+   ['fix','Baca foto tidak lagi langsung gagal saat server AI gratis penuh atau kuotanya habis: otomatis pindah ke model cadangan'],
+   ['new','Mode cadangan OCR: kalau semua model AI gagal, foto tetap dibaca sebagai teks dan kolom diisi sebisanya'],
+   ['up','Pesan gagal baca foto kini menyebut penyebabnya (penuh / kuota habis)']]},
  {v:'1.2',tgl:'21 November 2026',judul:'Kontrol transfer & grafik',items:[
    ['new','Cek nota dobel: peringatan merah jika nomor nota sudah pernah diajukan, simpan perlu konfirmasi'],
    ['new','Jejak audit: siapa & kapan request dibuat, di-ACC, ditransfer atau ditolak'],

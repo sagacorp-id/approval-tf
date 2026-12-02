@@ -10,7 +10,7 @@
  * Deploy: Terapkan > Deployment baru > Aplikasi web
  *   Jalankan sebagai: Saya | Yang memiliki akses: Siapa saja
  */
-var VERSION = '1.2.1';
+var VERSION = '1.2.2';
 var TZ = 'Asia/Jakarta';
 var DEF_EMAIL = 'internasionalkomp.karanganyar@gmail.com';
 var SHEETS = {
@@ -125,35 +125,66 @@ function write_(req) {
 /* ---------------- Gemini ---------------- */
 function ai_(prompt, images) {
   var p = PropertiesService.getScriptProperties(), key = p.getProperty('GEMINI_KEY'), ckey = p.getProperty('CLAUDE_KEY');
-  if (!key && !ckey) throw new Error('GEMINI_KEY belum diatur di Script properties');
-  var errs = [];
+  var cache = CacheService.getScriptCache(), t0 = Date.now(), stat = {}, skipped = 0;
+  function note(c) { stat[c] = (stat[c] || 0) + 1; }
+  function ringkas() { var a = Object.keys(stat).map(function (k) { return k + '×' + stat[k]; }); if (skipped) a.push(skipped + ' model dilewati'); return a.join(', ') || 'tanpa API key'; }
+  images = (images || []).filter(function (im) { return im && im.b64; }).slice(0, 4);
+
   if (key) {
-    var parts = [{ text: String(prompt || '') }];
-    (images || []).slice(0, 4).forEach(function (im) { if (im && im.b64) parts.push({ inline_data: { mime_type: im.mime || 'image/jpeg', data: im.b64 } }); });
-    var body = { contents: [{ role: 'user', parts: parts }], generationConfig: { temperature: 0.1, responseMimeType: 'application/json' } };
     var models = [];
-    try { models = modelList_(key); } catch (e) { errs.push(String(e.message || e)); }
+    try { models = modelList_(key); } catch (e) { note('daftar model gagal'); }
     if (p.getProperty('GEMINI_MODEL')) models.unshift(p.getProperty('GEMINI_MODEL'));
-    models = models.filter(function (m, i) { return m && models.indexOf(m) === i; }).slice(0, 4);
+    models = models.filter(function (m, i) { return m && models.indexOf(m) === i; });
+    var parts = [{ text: String(prompt || '') }];
+    images.forEach(function (im) { parts.push({ inline_data: { mime_type: im.mime || 'image/jpeg', data: im.b64 } }); });
     for (var i = 0; i < models.length; i++) {
-      for (var t = 0; t < 3; t++) {                       // coba ulang saat server Google sibuk
-        var res = callGemini_(key, models[i], body);
+      var m = models[i];
+      if (Date.now() - t0 > 35000) break;                               // jangan membuat pengguna menunggu terlalu lama
+      if (cache.get('tfbad:' + m)) { skipped++; continue; }             // baru saja gagal -> langsung model berikutnya
+      var cfg = /gemma/i.test(m) ? { temperature: 0.1 } : { temperature: 0.1, responseMimeType: 'application/json' };
+      for (var t = 0; t < 2; t++) {
+        var res = callGemini_(key, m, { contents: [{ role: 'user', parts: parts }], generationConfig: cfg });
         if (res.code === 200) {
           var j = JSON.parse(res.text), c = j.candidates && j.candidates[0];
           var txt = c && c.content && c.content.parts ? c.content.parts.map(function (x) { return x.text || ''; }).join('') : '';
           if (txt) return txt;
-          errs.push(models[i] + ': jawaban kosong'); break;
+          note('kosong'); break;
         }
-        errs.push(models[i] + ' ' + res.code);
-        if (res.code === 404 || res.code === 400) { p.deleteProperty('GEMINI_MODEL_AT'); break; }   // model diganti Google
-        if (res.code === 429 && /quota|exhaust/i.test(res.text) && t > 0) break;                  // kuota habis -> model lain
-        if ([429, 500, 502, 503, 504].indexOf(res.code) < 0) break;
-        Utilities.sleep(1500 * (t + 1));
+        note(res.code);
+        if (res.code === 400 && cfg.responseMimeType && /mime|json/i.test(res.text)) { delete cfg.responseMimeType; continue; }   // model tanpa mode JSON
+        if (res.code === 404) { p.deleteProperty('GEMINI_MODEL_AT'); cache.put('tfbad:' + m, '1', 3600); break; }               // model sudah diganti Google
+        if (res.code === 400 || res.code === 403) { cache.put('tfbad:' + m, '1', 900); break; }
+        if (res.code === 429) { cache.put('tfbad:' + m, '1', /per ?day|perday|limit: 0/i.test(res.text) ? 3600 : 90); break; }    // kuota habis -> model lain
+        if ([500, 502, 503, 504].indexOf(res.code) > -1) { if (t === 0) { Utilities.sleep(1200); continue; } cache.put('tfbad:' + m, '1', 120); }
+        break;
       }
     }
   }
-  if (ckey) return claude_(ckey, prompt, images);           // cadangan opsional (berbayar)
-  throw new Error('Server Gemini sedang sibuk, sudah dicoba ' + errs.length + 'x. Coba lagi 1-2 menit, atau isi form manual.');
+  if (ckey) { try { return claude_(ckey, prompt, images); } catch (e) { note('claude gagal'); } }   // cadangan opsional (berbayar)
+
+  // Jaring terakhir, gratis & tanpa API key: OCR Google Drive. Teks mentah dikirim ke dashboard untuk diisi sebisanya.
+  if (images.length) {
+    var teks = '';
+    try { teks = driveOcr_(images); } catch (e) { note('OCR Drive gagal: ' + String(e.message || e).slice(0, 80)); }
+    if (teks) return JSON.stringify({ _ocr: teks, _why: ringkas() });
+  }
+  throw new Error('Semua layanan baca otomatis gagal (' + ringkas() + '). Coba lagi beberapa menit, atau isi form manual.');
+}
+
+/** OCR gratis lewat Google Drive: gambar diubah jadi Google Doc sementara, teksnya diambil, lalu dihapus. */
+function driveOcr_(images) {
+  if (typeof Drive === 'undefined') throw new Error('layanan Drive API belum aktif (Editor > Layanan > + > Drive API)');
+  var out = [];
+  images.forEach(function (im, i) {
+    var blob = Utilities.newBlob(Utilities.base64Decode(im.b64), im.mime || 'image/jpeg', 'tf-ocr-' + i);
+    var f = Drive.Files.create({ name: 'tf-ocr-sementara', mimeType: 'application/vnd.google-apps.document' }, blob, { ocrLanguage: 'id', fields: 'id' });
+    try {
+      var r = UrlFetchApp.fetch('https://www.googleapis.com/drive/v3/files/' + f.id + '/export?mimeType=text/plain',
+        { headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() }, muteHttpExceptions: true });
+      if (r.getResponseCode() === 200) out.push(r.getContentText().replace(/^﻿/, '').trim());
+    } finally { try { Drive.Files.remove(f.id); } catch (e) {} }
+  });
+  return out.join('\n\n').trim();
 }
 
 /** Cadangan opsional: Claude API (berbayar). Aktif hanya jika properti CLAUDE_KEY diisi. */
@@ -165,7 +196,7 @@ function claude_(ckey, prompt, images) {
   var r = UrlFetchApp.fetch('https://api.anthropic.com/v1/messages', { method: 'post', contentType: 'application/json', muteHttpExceptions: true,
     headers: { 'x-api-key': ckey, 'anthropic-version': '2023-06-01' },
     payload: JSON.stringify({ model: model, max_tokens: 2000, temperature: 0.1, messages: [{ role: 'user', content: content }] }) });
-  if (r.getResponseCode() !== 200) throw new Error('Gemini sibuk dan Claude gagal (' + r.getResponseCode() + '). Coba lagi atau isi form manual.');
+  if (r.getResponseCode() !== 200) throw new Error('Claude gagal (' + r.getResponseCode() + ')');
   var j = JSON.parse(r.getContentText());
   return (j.content || []).map(function (x) { return x.text || ''; }).join('');
 }
@@ -176,25 +207,42 @@ function callGemini_(key, model, body) {
   return { code: r.getResponseCode(), text: r.getContentText() };
 }
 
-/** Urutan model cadangan: Flash terbaru dulu, lalu Flash lain, lalu Flash-Lite (disimpan 7 hari). */
+/** Urutan model (disimpan 7 hari): Flash terbaru, Flash-Lite (kuota gratis lebih besar), lalu Gemma (kuota terpisah, key yang sama). */
 function modelList_(key) {
-  var p = PropertiesService.getScriptProperties(), cached = p.getProperty('GEMINI_MODELS'), at = Number(p.getProperty('GEMINI_MODEL_AT') || 0);
+  var p = PropertiesService.getScriptProperties(), cached = p.getProperty('GEMINI_MODELS2'), at = Number(p.getProperty('GEMINI_MODEL_AT') || 0);
   if (cached && Date.now() - at < 7 * 864e5) return JSON.parse(cached);
   var r = UrlFetchApp.fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=200&key=' + encodeURIComponent(key), { muteHttpExceptions: true });
   if (r.getResponseCode() !== 200) throw new Error('Gagal membaca daftar model Gemini (' + r.getResponseCode() + '). Cek GEMINI_KEY.');
-  var all = (JSON.parse(r.getContentText()).models || []).filter(function (m) {
-    var n = m.name.replace('models/', '');
-    return /flash/i.test(n) && (m.supportedGenerationMethods || []).indexOf('generateContent') > -1 &&
-      !/tts|image|audio|live|preview|exp|embed|thinking|latest|\d{3}$/i.test(n);
-  }).map(function (m) { return m.name.replace('models/', ''); });
-  if (!all.length) throw new Error('Tidak ada model Gemini Flash yang tersedia untuk API key ini');
-  var full = all.filter(function (n) { return !/lite/i.test(n); }).sort(function (a, b) { return ver_(b) - ver_(a); });
-  var lite = all.filter(function (n) { return /lite/i.test(n); }).sort(function (a, b) { return ver_(b) - ver_(a); });
-  var list = full.concat(lite);
-  p.setProperty('GEMINI_MODELS', JSON.stringify(list)); p.setProperty('GEMINI_MODEL_AT', String(Date.now()));
+  var all = (JSON.parse(r.getContentText()).models || []).filter(function (m) { return (m.supportedGenerationMethods || []).indexOf('generateContent') > -1; })
+    .map(function (m) { return m.name.replace('models/', ''); });
+  var flash = all.filter(function (n) { return /flash/i.test(n) && !/tts|image|audio|live|preview|exp|embed|thinking|latest|\d{3}$/i.test(n); });
+  var byVer = function (a, b) { return ver_(b) - ver_(a); };
+  var full = flash.filter(function (n) { return !/lite/i.test(n); }).sort(byVer).slice(0, 2);
+  var lite = flash.filter(function (n) { return /lite/i.test(n); }).sort(byVer).slice(0, 2);
+  var size = function (n) { var m = n.match(/(\d+)b\b/i); return m ? Number(m[1]) : 0; };
+  var gemma = all.filter(function (n) { return /^gemma/i.test(n) && size(n) >= 4; }).sort(function (a, b) { return ver_(b) - ver_(a) || size(b) - size(a); }).slice(0, 2);
+  var list = full.concat(lite, gemma);
+  if (!list.length) throw new Error('Tidak ada model Gemini yang tersedia untuk API key ini');
+  p.setProperty('GEMINI_MODELS2', JSON.stringify(list)); p.setProperty('GEMINI_MODEL_AT', String(Date.now()));
   return list;
 }
-function pickModel_(key) { return modelList_(key)[0]; }
+
+/** Jalankan dari editor untuk melihat kondisi tiap layanan baca foto (lihat Log eksekusi). */
+function tesBacaFoto() {
+  var p = PropertiesService.getScriptProperties(), key = p.getProperty('GEMINI_KEY');
+  if (key) {
+    p.deleteProperty('GEMINI_MODEL_AT');
+    modelList_(key).forEach(function (m) {
+      var r = callGemini_(key, m, { contents: [{ role: 'user', parts: [{ text: 'Balas satu kata: OK' }] }] });
+      var ket = r.code === 200 ? 'OK' : r.code === 429 ? 'kuota habis / terlalu sering' : r.code === 503 ? 'server Google penuh' : 'gagal';
+      Logger.log(m + ' -> ' + r.code + ' (' + ket + ')' + (r.code === 200 ? '' : ' ' + r.text.replace(/\s+/g, ' ').slice(0, 160)));
+      CacheService.getScriptCache().remove('tfbad:' + m);
+    });
+  } else Logger.log('GEMINI_KEY belum diatur');
+  try { Logger.log('OCR Drive -> OK, terbaca: "' + driveOcr_([{ mime: 'image/png', b64: TES_PNG_ }]).replace(/\s+/g, ' ') + '"'); }
+  catch (e) { Logger.log('OCR Drive -> GAGAL: ' + e.message); }
+}
+var TES_PNG_ = 'iVBORw0KGgoAAAANSUhEUgAAAWgAAABaAQAAAAC9W/FqAAACZklEQVR42u2WMW7XMBjFf84/aiJRkYxsyQEYOjIgJUfgCD1GByQ8MDD2CH9uEvUE5QZGYoDNSBVyJdePwW6TP+rCCMq3OX56ft/z+6wY8RdVsaN39I7e0f8v+sEswI8eHjYUMvC5X5cRuIIPnkaSNZJjcAySbht5hgSSbxJMK40HkJXliIdvoIvILR6webcoCYADSLBgwZHAUAN3wHKiu338cge3AkYEIj6d7P7o0gqgcSQSgMVQY0JisK6wVxxkdNXJGjz4tg/xYK6ZAL2OnJ2Bu3xkrAHRPunpW6h59wUrzO0L3ggDYBuaQAV5WeSNdQwt/cgMVEV3j+o/PHmmUp2pPOX06kmJLLDMVfLr1UUQwJh6uD/fKvm0YS0m5PM5Zit/FW4Ae29X9LjKrPhqlzACspk7/DTAcUMuayFFSMABZoBlvcuZ7xv0jSlKYo17wEcAtyoZOdFdlS5Dy4h1H2FaNl2+2qSCkXOgqsH3wGLALGPpMgBNjsdj3eVEchwZrLsB6H3mbjuVgK83U5TYGS6fmcuXwAxVD7i3yl0KC71/qO8t7cbvXEsCD+OBnJN0yEHJ+Sh+sw1XALAWUk2sn6bwJCdWFYwu1u22hdA+cqeCzqTXJMAHiBwd8wJEfE/Ce0DW90gy8p1UhYPkm6WLvO/ctExSarRg4mQHxSZ2dkASCvABDpKHIUHnJjdI0C0QYFJsYnlPDHnkaziH0ZyOhKlPXzaRnW6hgjm/J73fODsXe1cHFy7AWGO55GJcLVXEWOCAIXcZYIpGknwnRSM3haboNpoHKTZyncz+r7mjd/SO3tH/JPo3PDcdIlvv+T8AAAAASUVORK5CYII=';
 
 function ver_(n) { var m = n.match(/(\d+)(?:\.(\d+))?/); return m ? Number(m[1]) * 100 + Number(m[2] || 0) : 0; }
 
@@ -353,6 +401,7 @@ function tesSetelan() {
   var p = PropertiesService.getScriptProperties();
   Logger.log('PIN: ' + (p.getProperty('PIN') ? 'sudah diatur' : 'BELUM diatur'));
   Logger.log('GEMINI_KEY: ' + (p.getProperty('GEMINI_KEY') ? 'sudah diatur' : 'BELUM diatur'));
-  if (p.getProperty('GEMINI_KEY')) { p.deleteProperty('GEMINI_MODEL_AT'); Logger.log('Urutan model Gemini: ' + modelList_(p.getProperty('GEMINI_KEY')).slice(0, 4).join(' → ')); } Logger.log('CLAUDE_KEY (cadangan): ' + (p.getProperty('CLAUDE_KEY') ? 'aktif' : 'tidak dipakai'));
+  if (p.getProperty('GEMINI_KEY')) { p.deleteProperty('GEMINI_MODEL_AT'); Logger.log('Urutan model: ' + modelList_(p.getProperty('GEMINI_KEY')).join(' → ')); }
+  Logger.log('Untuk cek kondisi baca foto, jalankan fungsi tesBacaFoto');
   Logger.log('Data: ' + JSON.stringify(Object.keys(loadAll_().requests).length) + ' request');
 }
