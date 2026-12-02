@@ -4,12 +4,13 @@
  * Script properties (Setelan project > Properti skrip):
  *   PIN          : PIN akses aplikasi (wajib)
  *   GEMINI_KEY   : API key Google AI Studio (untuk baca foto)
+ *   CLAUDE_KEY   : opsional, cadangan berbayar jika Gemini sibuk
  *   GEMINI_MODEL : opsional, kosongkan agar model Flash terbaru dipilih otomatis
  * Laporan otomatis: jalankan pasangJadwalLaporan() sekali (kirim tiap tanggal 1 jam 07.00 WIB).
  * Deploy: Terapkan > Deployment baru > Aplikasi web
  *   Jalankan sebagai: Saya | Yang memiliki akses: Siapa saja
  */
-var VERSION = '1.2';
+var VERSION = '1.2.1';
 var TZ = 'Asia/Jakarta';
 var DEF_EMAIL = 'internasionalkomp.karanganyar@gmail.com';
 var SHEETS = {
@@ -123,21 +124,50 @@ function write_(req) {
 
 /* ---------------- Gemini ---------------- */
 function ai_(prompt, images) {
-  var p = PropertiesService.getScriptProperties(), key = p.getProperty('GEMINI_KEY');
-  if (!key) throw new Error('GEMINI_KEY belum diatur di Script properties');
-  var parts = [{ text: String(prompt || '') }];
-  (images || []).slice(0, 4).forEach(function (im) { if (im && im.b64) parts.push({ inline_data: { mime_type: im.mime || 'image/jpeg', data: im.b64 } }); });
-  var body = { contents: [{ role: 'user', parts: parts }], generationConfig: { temperature: 0.1, responseMimeType: 'application/json' } };
-  var model = p.getProperty('GEMINI_MODEL') || pickModel_(key, false);
-  var res = callGemini_(key, model, body);
-  if (res.code === 404 || res.code === 400 && /model/i.test(res.text)) {   // model sudah diganti Google -> pilih ulang
-    model = pickModel_(key, true); res = callGemini_(key, model, body);
+  var p = PropertiesService.getScriptProperties(), key = p.getProperty('GEMINI_KEY'), ckey = p.getProperty('CLAUDE_KEY');
+  if (!key && !ckey) throw new Error('GEMINI_KEY belum diatur di Script properties');
+  var errs = [];
+  if (key) {
+    var parts = [{ text: String(prompt || '') }];
+    (images || []).slice(0, 4).forEach(function (im) { if (im && im.b64) parts.push({ inline_data: { mime_type: im.mime || 'image/jpeg', data: im.b64 } }); });
+    var body = { contents: [{ role: 'user', parts: parts }], generationConfig: { temperature: 0.1, responseMimeType: 'application/json' } };
+    var models = [];
+    try { models = modelList_(key); } catch (e) { errs.push(String(e.message || e)); }
+    if (p.getProperty('GEMINI_MODEL')) models.unshift(p.getProperty('GEMINI_MODEL'));
+    models = models.filter(function (m, i) { return m && models.indexOf(m) === i; }).slice(0, 4);
+    for (var i = 0; i < models.length; i++) {
+      for (var t = 0; t < 3; t++) {                       // coba ulang saat server Google sibuk
+        var res = callGemini_(key, models[i], body);
+        if (res.code === 200) {
+          var j = JSON.parse(res.text), c = j.candidates && j.candidates[0];
+          var txt = c && c.content && c.content.parts ? c.content.parts.map(function (x) { return x.text || ''; }).join('') : '';
+          if (txt) return txt;
+          errs.push(models[i] + ': jawaban kosong'); break;
+        }
+        errs.push(models[i] + ' ' + res.code);
+        if (res.code === 404 || res.code === 400) { p.deleteProperty('GEMINI_MODEL_AT'); break; }   // model diganti Google
+        if (res.code === 429 && /quota|exhaust/i.test(res.text) && t > 0) break;                  // kuota habis -> model lain
+        if ([429, 500, 502, 503, 504].indexOf(res.code) < 0) break;
+        Utilities.sleep(1500 * (t + 1));
+      }
+    }
   }
-  if (res.code !== 200) throw new Error('Gemini ' + res.code + ': ' + res.text.slice(0, 200));
-  var j = JSON.parse(res.text), c = j.candidates && j.candidates[0];
-  var txt = c && c.content && c.content.parts ? c.content.parts.map(function (x) { return x.text || ''; }).join('') : '';
-  if (!txt) throw new Error('Gemini tidak memberi jawaban');
-  return txt;
+  if (ckey) return claude_(ckey, prompt, images);           // cadangan opsional (berbayar)
+  throw new Error('Server Gemini sedang sibuk, sudah dicoba ' + errs.length + 'x. Coba lagi 1-2 menit, atau isi form manual.');
+}
+
+/** Cadangan opsional: Claude API (berbayar). Aktif hanya jika properti CLAUDE_KEY diisi. */
+function claude_(ckey, prompt, images) {
+  var content = [];
+  (images || []).slice(0, 4).forEach(function (im) { if (im && im.b64) content.push({ type: 'image', source: { type: 'base64', media_type: im.mime || 'image/jpeg', data: im.b64 } }); });
+  content.push({ type: 'text', text: String(prompt || '') });
+  var model = PropertiesService.getScriptProperties().getProperty('CLAUDE_MODEL') || 'claude-sonnet-5-5';
+  var r = UrlFetchApp.fetch('https://api.anthropic.com/v1/messages', { method: 'post', contentType: 'application/json', muteHttpExceptions: true,
+    headers: { 'x-api-key': ckey, 'anthropic-version': '2023-06-01' },
+    payload: JSON.stringify({ model: model, max_tokens: 2000, temperature: 0.1, messages: [{ role: 'user', content: content }] }) });
+  if (r.getResponseCode() !== 200) throw new Error('Gemini sibuk dan Claude gagal (' + r.getResponseCode() + '). Coba lagi atau isi form manual.');
+  var j = JSON.parse(r.getContentText());
+  return (j.content || []).map(function (x) { return x.text || ''; }).join('');
 }
 
 function callGemini_(key, model, body) {
@@ -146,22 +176,26 @@ function callGemini_(key, model, body) {
   return { code: r.getResponseCode(), text: r.getContentText() };
 }
 
-/** Pilih model Flash stabil terbaru yang mendukung generateContent (disimpan 7 hari). */
-function pickModel_(key, force) {
-  var p = PropertiesService.getScriptProperties(), cached = p.getProperty('GEMINI_MODEL_AUTO'), at = Number(p.getProperty('GEMINI_MODEL_AT') || 0);
-  if (!force && cached && Date.now() - at < 7 * 864e5) return cached;
+/** Urutan model cadangan: Flash terbaru dulu, lalu Flash lain, lalu Flash-Lite (disimpan 7 hari). */
+function modelList_(key) {
+  var p = PropertiesService.getScriptProperties(), cached = p.getProperty('GEMINI_MODELS'), at = Number(p.getProperty('GEMINI_MODEL_AT') || 0);
+  if (cached && Date.now() - at < 7 * 864e5) return JSON.parse(cached);
   var r = UrlFetchApp.fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=200&key=' + encodeURIComponent(key), { muteHttpExceptions: true });
   if (r.getResponseCode() !== 200) throw new Error('Gagal membaca daftar model Gemini (' + r.getResponseCode() + '). Cek GEMINI_KEY.');
-  var list = (JSON.parse(r.getContentText()).models || []).filter(function (m) {
+  var all = (JSON.parse(r.getContentText()).models || []).filter(function (m) {
     var n = m.name.replace('models/', '');
     return /flash/i.test(n) && (m.supportedGenerationMethods || []).indexOf('generateContent') > -1 &&
-      !/lite|tts|image|audio|live|preview|exp|embed|thinking|latest|\d{3}$/i.test(n);
+      !/tts|image|audio|live|preview|exp|embed|thinking|latest|\d{3}$/i.test(n);
   }).map(function (m) { return m.name.replace('models/', ''); });
-  if (!list.length) throw new Error('Tidak ada model Gemini Flash yang tersedia untuk API key ini');
-  list.sort(function (a, b) { return ver_(b) - ver_(a); });
-  p.setProperty('GEMINI_MODEL_AUTO', list[0]); p.setProperty('GEMINI_MODEL_AT', String(Date.now()));
-  return list[0];
+  if (!all.length) throw new Error('Tidak ada model Gemini Flash yang tersedia untuk API key ini');
+  var full = all.filter(function (n) { return !/lite/i.test(n); }).sort(function (a, b) { return ver_(b) - ver_(a); });
+  var lite = all.filter(function (n) { return /lite/i.test(n); }).sort(function (a, b) { return ver_(b) - ver_(a); });
+  var list = full.concat(lite);
+  p.setProperty('GEMINI_MODELS', JSON.stringify(list)); p.setProperty('GEMINI_MODEL_AT', String(Date.now()));
+  return list;
 }
+function pickModel_(key) { return modelList_(key)[0]; }
+
 function ver_(n) { var m = n.match(/(\d+)(?:\.(\d+))?/); return m ? Number(m[1]) * 100 + Number(m[2] || 0) : 0; }
 
 function up_(s) { return String(s == null ? '' : s).replace(/\s+/g, ' ').trim().toUpperCase(); }
@@ -319,6 +353,6 @@ function tesSetelan() {
   var p = PropertiesService.getScriptProperties();
   Logger.log('PIN: ' + (p.getProperty('PIN') ? 'sudah diatur' : 'BELUM diatur'));
   Logger.log('GEMINI_KEY: ' + (p.getProperty('GEMINI_KEY') ? 'sudah diatur' : 'BELUM diatur'));
-  if (p.getProperty('GEMINI_KEY')) Logger.log('Model Gemini terpilih: ' + pickModel_(p.getProperty('GEMINI_KEY'), true));
+  if (p.getProperty('GEMINI_KEY')) { p.deleteProperty('GEMINI_MODEL_AT'); Logger.log('Urutan model Gemini: ' + modelList_(p.getProperty('GEMINI_KEY')).slice(0, 4).join(' → ')); } Logger.log('CLAUDE_KEY (cadangan): ' + (p.getProperty('CLAUDE_KEY') ? 'aktif' : 'tidak dipakai'));
   Logger.log('Data: ' + JSON.stringify(Object.keys(loadAll_().requests).length) + ' request');
 }
