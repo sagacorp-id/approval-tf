@@ -640,14 +640,14 @@ details.old .cl{margin-top:12px}
     </div>
   </section>
 </div>
-<footer class="ver"><div class="vline"><span>Dashboard Form Approval TF</span><b id="verTag">v1.3</b><span>Internasional Komputer Karanganyar</span></div>
+<footer class="ver"><div class="vline"><span>Dashboard Form Approval TF</span><b id="verTag">v1.3.1</b><span>Internasional Komputer Karanganyar</span></div>
   <div class="sig" title="SG"><span class="sgn">SG</span><svg class="swash" viewBox="0 0 120 18" preserveAspectRatio="none"><path d="M3 12 C 25 3, 55 17, 78 9 S 108 4, 117 7"/></svg></div></footer>
 <div class="toast" id="toast"></div>
 <div class="ctip" id="ctip"></div>
 <div class="modal" id="modal"><div class="mbox"><div class="mic" id="mIc"></div><h3 id="mTitle"></h3><div class="mbody" id="mBody"></div>
   <div class="btns" style="justify-content:center" id="mBtns"></div></div></div>
 
-<script src="config.js?v=20261209170000"></script>
+<script src="config.js?v=20261209173000"></script>
 <script>/* Lapisan standalone: dipakai hanya jika halaman TIDAK berjalan di dalam Claude.
    Menyediakan window.claude.use('db' | 'sample') dengan backend Google Apps Script + Google Sheet + Gemini. */
 (function(){
@@ -1984,8 +1984,10 @@ function drawChart(){
 
 /* ================= VERSI & CATATAN PEMBARUAN =================
    Tambahkan entri BARU di paling atas setiap kali ada pembaruan. */
-var APP_VERSION='1.3';
+var APP_VERSION='1.3.1';
 var CHANGELOG=[
+ {v:'1.3.1',tgl:'9 Desember 2026',judul:'Perbaikan API key Groq',items:[
+   ['fix','API key Groq terbaca juga dengan nama properti GROQ_API_KEY (sebelumnya hanya GROQ_KEY)']]},
  {v:'1.3',tgl:'9 Desember 2026',judul:'Baca foto lebih cepat + Groq',items:[
    ['new','Baca foto kini memakai Groq lebih dulu (jauh lebih cepat), Gemini otomatis jadi cadangan'],
    ['up','Gemini dipercepat: mode "berpikir" dimatikan / dikecilkan saat membaca invoice'],

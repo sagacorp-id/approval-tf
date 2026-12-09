@@ -3,9 +3,9 @@
  * Tempel di: Spreadsheet "DATABASE APPROVAL TF" > Ekstensi > Apps Script
  * Script properties (Setelan project > Properti skrip):
  *   PIN          : PIN akses aplikasi (wajib)
- *   GROQ_KEY     : API key Groq (console.groq.com > API Keys) — baca foto paling cepat, dicoba PERTAMA
+ *   GROQ_KEY     : (atau GROQ_API_KEY) API key Groq (console.groq.com > API Keys) — baca foto paling cepat, dicoba PERTAMA
  *   GROQ_MODEL   : opsional, paksa model vision Groq tertentu (mis. qwen/qwen3.8-27b)
- *   GEMINI_KEY   : API key Google AI Studio (cadangan jika Groq penuh / kuota habis)
+ *   GEMINI_KEY   : (atau GEMINI_API_KEY) API key Google AI Studio (cadangan jika Groq penuh / kuota habis)
  *   GEMINI_MODEL : opsional, kosongkan agar model Flash terbaru dipilih otomatis
  *   AI_ORDER     : opsional, urutan layanan, default "groq,gemini" (bisa "gemini,groq")
  *   CLAUDE_KEY   : opsional, cadangan berbayar terakhir
@@ -13,7 +13,7 @@
  * Deploy: Terapkan > Deployment baru > Aplikasi web
  *   Jalankan sebagai: Saya | Yang memiliki akses: Siapa saja
  */
-var VERSION = '1.3';
+var VERSION = '1.3.1';
 var TZ = 'Asia/Jakarta';
 var DEF_EMAIL = 'internasionalkomp.karanganyar@gmail.com';
 var SHEETS = {
@@ -36,7 +36,7 @@ function doPost(e) {
   if (String(req.pin || '') !== String(pin)) return out_({ ok: false, error: 'PIN salah', code: 'bad_pin' });
   try {
     switch (req.action) {
-      case 'ping': var pp = PropertiesService.getScriptProperties(); return out_({ ok: true, version: VERSION, ai: !!(pp.getProperty('GROQ_KEY') || pp.getProperty('GEMINI_KEY')) });
+      case 'ping': var pp = PropertiesService.getScriptProperties(); return out_({ ok: true, version: VERSION, ai: !!(key_('GROQ') || key_('GEMINI')) });
       case 'load': return out_({ ok: true, data: loadAll_(), ts: Date.now() });
       case 'set': case 'update': case 'delete': return out_(write_(req));
       case 'ai': var r = ai_(req.prompt, req.images || []); return out_({ ok: true, text: r.text, meta: r.meta });
@@ -48,6 +48,9 @@ function doPost(e) {
     return out_({ ok: false, error: String(err && err.message || err) });
   }
 }
+
+/** API key: terima beberapa nama properti (GROQ_KEY / GROQ_API_KEY, GEMINI_KEY / GEMINI_API_KEY). */
+function key_(name) { var p = PropertiesService.getScriptProperties(); return (p.getProperty(name + '_KEY') || p.getProperty(name + '_API_KEY') || '').trim(); }
 
 function out_(o) { return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON); }
 
@@ -138,13 +141,13 @@ function ai_(prompt, images) {
 
   for (var o = 0; o < order.length; o++) {
     if (Date.now() - t0 > 40000) break;                                   // jangan membuat pengguna menunggu terlalu lama
-    if (order[o] === 'groq' && p.getProperty('GROQ_KEY')) {
-      var g = groqRead_(p.getProperty('GROQ_KEY'), prompt, images, cache, note, tried, t0);
+    if (order[o] === 'groq' && key_('GROQ')) {
+      var g = groqRead_(key_('GROQ'), prompt, images, cache, note, tried, t0);
       if (g.skipped) skipped += g.skipped;
       if (g.text) return done(g.text, 'Groq', g.model);
     }
-    if (order[o] === 'gemini' && p.getProperty('GEMINI_KEY')) {
-      var m = geminiRead_(p.getProperty('GEMINI_KEY'), prompt, images, cache, note, tried, t0);
+    if (order[o] === 'gemini' && key_('GEMINI')) {
+      var m = geminiRead_(key_('GEMINI'), prompt, images, cache, note, tried, t0);
       if (m.skipped) skipped += m.skipped;
       if (m.text) return done(m.text, 'Gemini', m.model);
     }
@@ -271,9 +274,9 @@ function thinkingCfg_(m) {
 /** Info untuk Pengaturan: layanan & model yang akan dipakai. */
 function aiInfo_() {
   var p = PropertiesService.getScriptProperties(), info = { order: String(p.getProperty('AI_ORDER') || 'groq,gemini'), groq: null, gemini: null, claude: !!p.getProperty('CLAUDE_KEY') };
-  if (p.getProperty('GROQ_KEY')) { try { info.groq = groqModels_(p.getProperty('GROQ_KEY')); } catch (e) { info.groq = ['(gagal cek: ' + e.message + ')']; } }
-  if (p.getProperty('GEMINI_KEY')) {
-    try { var g = modelList_(p.getProperty('GEMINI_KEY')); if (p.getProperty('GEMINI_MODEL')) g.unshift(p.getProperty('GEMINI_MODEL')); info.gemini = g; }
+  if (key_('GROQ')) { try { info.groq = groqModels_(key_('GROQ')); } catch (e) { info.groq = ['(gagal cek: ' + e.message + ')']; } }
+  if (key_('GEMINI')) {
+    try { var g = modelList_(key_('GEMINI')); if (p.getProperty('GEMINI_MODEL')) g.unshift(p.getProperty('GEMINI_MODEL')); info.gemini = g; }
     catch (e) { info.gemini = ['(gagal cek: ' + e.message + ')']; }
   }
   return info;
@@ -337,7 +340,7 @@ function modelList_(key) {
 
 /** Jalankan dari editor untuk melihat kondisi tiap layanan baca foto (lihat Log eksekusi). */
 function tesBacaFoto() {
-  var p = PropertiesService.getScriptProperties(), key = p.getProperty('GEMINI_KEY'), gk = p.getProperty('GROQ_KEY');
+  var p = PropertiesService.getScriptProperties(), key = key_('GEMINI'), gk = key_('GROQ');
   if (gk) {
     p.deleteProperty('GROQ_MODEL_AT');
     groqModels_(gk).forEach(function (m) {
@@ -517,10 +520,10 @@ function tesSetelan() {
   ['requests', 'rekening', 'settings'].forEach(sheet_);
   var p = PropertiesService.getScriptProperties();
   Logger.log('PIN: ' + (p.getProperty('PIN') ? 'sudah diatur' : 'BELUM diatur'));
-  Logger.log('GROQ_KEY: ' + (p.getProperty('GROQ_KEY') ? 'sudah diatur' : 'BELUM diatur'));
-  if (p.getProperty('GROQ_KEY')) { p.deleteProperty('GROQ_MODEL_AT'); Logger.log('Model Groq: ' + groqModels_(p.getProperty('GROQ_KEY')).join(' → ')); }
-  Logger.log('GEMINI_KEY: ' + (p.getProperty('GEMINI_KEY') ? 'sudah diatur' : 'BELUM diatur'));
-  if (p.getProperty('GEMINI_KEY')) { p.deleteProperty('GEMINI_MODEL_AT'); Logger.log('Urutan model: ' + modelList_(p.getProperty('GEMINI_KEY')).join(' → ')); }
+  Logger.log('GROQ_KEY / GROQ_API_KEY: ' + (key_('GROQ') ? 'sudah diatur' : 'BELUM diatur'));
+  if (key_('GROQ')) { p.deleteProperty('GROQ_MODEL_AT'); Logger.log('Model Groq: ' + groqModels_(key_('GROQ')).join(' → ')); }
+  Logger.log('GEMINI_KEY: ' + (key_('GEMINI') ? 'sudah diatur' : 'BELUM diatur'));
+  if (key_('GEMINI')) { p.deleteProperty('GEMINI_MODEL_AT'); Logger.log('Urutan model: ' + modelList_(key_('GEMINI')).join(' → ')); }
   Logger.log('Untuk cek kondisi baca foto, jalankan fungsi tesBacaFoto');
   Logger.log('Data: ' + JSON.stringify(Object.keys(loadAll_().requests).length) + ' request');
 }
