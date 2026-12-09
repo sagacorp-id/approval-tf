@@ -3,14 +3,17 @@
  * Tempel di: Spreadsheet "DATABASE APPROVAL TF" > Ekstensi > Apps Script
  * Script properties (Setelan project > Properti skrip):
  *   PIN          : PIN akses aplikasi (wajib)
- *   GEMINI_KEY   : API key Google AI Studio (untuk baca foto)
- *   CLAUDE_KEY   : opsional, cadangan berbayar jika Gemini sibuk
+ *   GROQ_KEY     : API key Groq (console.groq.com > API Keys) — baca foto paling cepat, dicoba PERTAMA
+ *   GROQ_MODEL   : opsional, paksa model vision Groq tertentu (mis. qwen/qwen3.8-27b)
+ *   GEMINI_KEY   : API key Google AI Studio (cadangan jika Groq penuh / kuota habis)
  *   GEMINI_MODEL : opsional, kosongkan agar model Flash terbaru dipilih otomatis
+ *   AI_ORDER     : opsional, urutan layanan, default "groq,gemini" (bisa "gemini,groq")
+ *   CLAUDE_KEY   : opsional, cadangan berbayar terakhir
  * Laporan otomatis: jalankan pasangJadwalLaporan() sekali (kirim tiap tanggal 1 jam 07.00 WIB).
  * Deploy: Terapkan > Deployment baru > Aplikasi web
  *   Jalankan sebagai: Saya | Yang memiliki akses: Siapa saja
  */
-var VERSION = '1.2.2';
+var VERSION = '1.3';
 var TZ = 'Asia/Jakarta';
 var DEF_EMAIL = 'internasionalkomp.karanganyar@gmail.com';
 var SHEETS = {
@@ -33,10 +36,11 @@ function doPost(e) {
   if (String(req.pin || '') !== String(pin)) return out_({ ok: false, error: 'PIN salah', code: 'bad_pin' });
   try {
     switch (req.action) {
-      case 'ping': return out_({ ok: true, version: VERSION, ai: !!PropertiesService.getScriptProperties().getProperty('GEMINI_KEY') });
+      case 'ping': var pp = PropertiesService.getScriptProperties(); return out_({ ok: true, version: VERSION, ai: !!(pp.getProperty('GROQ_KEY') || pp.getProperty('GEMINI_KEY')) });
       case 'load': return out_({ ok: true, data: loadAll_(), ts: Date.now() });
       case 'set': case 'update': case 'delete': return out_(write_(req));
-      case 'ai': return out_({ ok: true, text: ai_(req.prompt, req.images || []) });
+      case 'ai': var r = ai_(req.prompt, req.images || []); return out_({ ok: true, text: r.text, meta: r.meta });
+      case 'aiInfo': return out_({ ok: true, info: aiInfo_() });
       case 'sendReport': return out_(kirimLaporan_(req.month || bulanIni_()));
       default: return out_({ ok: false, error: 'Aksi tidak dikenal' });
     }
@@ -122,53 +126,157 @@ function write_(req) {
   } finally { lock.releaseLock(); }
 }
 
-/* ---------------- Gemini ---------------- */
+/* ---------------- Baca foto: Groq (cepat) -> Gemini -> Claude (opsional) -> OCR Drive ---------------- */
 function ai_(prompt, images) {
-  var p = PropertiesService.getScriptProperties(), key = p.getProperty('GEMINI_KEY'), ckey = p.getProperty('CLAUDE_KEY');
-  var cache = CacheService.getScriptCache(), t0 = Date.now(), stat = {}, skipped = 0;
+  var p = PropertiesService.getScriptProperties(), cache = CacheService.getScriptCache();
+  var t0 = Date.now(), stat = {}, skipped = 0, tried = [];
   function note(c) { stat[c] = (stat[c] || 0) + 1; }
   function ringkas() { var a = Object.keys(stat).map(function (k) { return k + '×' + stat[k]; }); if (skipped) a.push(skipped + ' model dilewati'); return a.join(', ') || 'tanpa API key'; }
-  images = (images || []).filter(function (im) { return im && im.b64; }).slice(0, 4);
+  function done(text, provider, model) { return { text: text, meta: { provider: provider, model: model, ms: Date.now() - t0, tried: tried } }; }
+  images = (images || []).filter(function (im) { return im && im.b64; }).slice(0, 5);
+  var order = String(p.getProperty('AI_ORDER') || 'groq,gemini').toLowerCase().split(/[ ,>]+/);
 
-  if (key) {
-    var models = [];
-    try { models = modelList_(key); } catch (e) { note('daftar model gagal'); }
-    if (p.getProperty('GEMINI_MODEL')) models.unshift(p.getProperty('GEMINI_MODEL'));
-    models = models.filter(function (m, i) { return m && models.indexOf(m) === i; });
-    var parts = [{ text: String(prompt || '') }];
-    images.forEach(function (im) { parts.push({ inline_data: { mime_type: im.mime || 'image/jpeg', data: im.b64 } }); });
-    for (var i = 0; i < models.length; i++) {
-      var m = models[i];
-      if (Date.now() - t0 > 35000) break;                               // jangan membuat pengguna menunggu terlalu lama
-      if (cache.get('tfbad:' + m)) { skipped++; continue; }             // baru saja gagal -> langsung model berikutnya
-      var cfg = /gemma/i.test(m) ? { temperature: 0.1 } : { temperature: 0.1, responseMimeType: 'application/json' };
-      for (var t = 0; t < 2; t++) {
-        var res = callGemini_(key, m, { contents: [{ role: 'user', parts: parts }], generationConfig: cfg });
-        if (res.code === 200) {
-          var j = JSON.parse(res.text), c = j.candidates && j.candidates[0];
-          var txt = c && c.content && c.content.parts ? c.content.parts.map(function (x) { return x.text || ''; }).join('') : '';
-          if (txt) return txt;
-          note('kosong'); break;
-        }
-        note(res.code);
-        if (res.code === 400 && cfg.responseMimeType && /mime|json/i.test(res.text)) { delete cfg.responseMimeType; continue; }   // model tanpa mode JSON
-        if (res.code === 404) { p.deleteProperty('GEMINI_MODEL_AT'); cache.put('tfbad:' + m, '1', 3600); break; }               // model sudah diganti Google
-        if (res.code === 400 || res.code === 403) { cache.put('tfbad:' + m, '1', 900); break; }
-        if (res.code === 429) { cache.put('tfbad:' + m, '1', /per ?day|perday|limit: 0/i.test(res.text) ? 3600 : 90); break; }    // kuota habis -> model lain
-        if ([500, 502, 503, 504].indexOf(res.code) > -1) { if (t === 0) { Utilities.sleep(1200); continue; } cache.put('tfbad:' + m, '1', 120); }
-        break;
-      }
+  for (var o = 0; o < order.length; o++) {
+    if (Date.now() - t0 > 40000) break;                                   // jangan membuat pengguna menunggu terlalu lama
+    if (order[o] === 'groq' && p.getProperty('GROQ_KEY')) {
+      var g = groqRead_(p.getProperty('GROQ_KEY'), prompt, images, cache, note, tried, t0);
+      if (g.skipped) skipped += g.skipped;
+      if (g.text) return done(g.text, 'Groq', g.model);
+    }
+    if (order[o] === 'gemini' && p.getProperty('GEMINI_KEY')) {
+      var m = geminiRead_(p.getProperty('GEMINI_KEY'), prompt, images, cache, note, tried, t0);
+      if (m.skipped) skipped += m.skipped;
+      if (m.text) return done(m.text, 'Gemini', m.model);
     }
   }
-  if (ckey) { try { return claude_(ckey, prompt, images); } catch (e) { note('claude gagal'); } }   // cadangan opsional (berbayar)
+  var ckey = p.getProperty('CLAUDE_KEY');
+  if (ckey) { try { var cm = p.getProperty('CLAUDE_MODEL') || 'claude-sonnet-5-5'; return done(claude_(ckey, prompt, images), 'Claude', cm); } catch (e) { note('claude gagal'); } }
 
   // Jaring terakhir, gratis & tanpa API key: OCR Google Drive. Teks mentah dikirim ke dashboard untuk diisi sebisanya.
   if (images.length) {
     var teks = '';
     try { teks = driveOcr_(images); } catch (e) { note('OCR Drive gagal: ' + String(e.message || e).slice(0, 80)); }
-    if (teks) return JSON.stringify({ _ocr: teks, _why: ringkas() });
+    if (teks) return done(JSON.stringify({ _ocr: teks, _why: ringkas() }), 'OCR Google Drive', 'drive-ocr');
   }
-  throw new Error('Semua layanan baca otomatis gagal (' + ringkas() + '). Coba lagi beberapa menit, atau isi form manual.');
+  throw new Error('Semua layanan baca otomatis gagal (' + ringkas() + '), ' + Math.round((Date.now() - t0) / 1000) + ' detik. Coba lagi beberapa menit, atau isi form manual.');
+}
+
+/* ---------- Groq (OpenAI-compatible) ---------- */
+var GROQ_DEFAULT_ = ['qwen/qwen3.8-27b', 'qwen/qwen3.6-27b', 'meta-models/muse-spark-open', 'meta-llama/llama-4-scout-17b-16e-instruct', 'meta-llama/llama-4-maverick-17b-128e-instruct'];
+function groqMaxImg_(m) { return /qwen/i.test(m) ? 3 : 5; }
+
+/** Model vision Groq yang aktif untuk key ini (daftar dicek ulang tiap 1 hari). */
+function groqModels_(key) {
+  var p = PropertiesService.getScriptProperties(), list = GROQ_DEFAULT_.slice();
+  var forced = p.getProperty('GROQ_MODEL');
+  var cached = p.getProperty('GROQ_MODELS'), at = Number(p.getProperty('GROQ_MODEL_AT') || 0);
+  if (cached && Date.now() - at < 864e5) list = JSON.parse(cached);
+  else {
+    try {
+      var r = UrlFetchApp.fetch('https://api.groq.com/openai/v1/models', { headers: { Authorization: 'Bearer ' + key }, muteHttpExceptions: true });
+      if (r.getResponseCode() === 200) {
+        var ids = (JSON.parse(r.getContentText()).data || []).filter(function (m) { return m.active !== false; }).map(function (m) { return m.id; });
+        var known = GROQ_DEFAULT_.filter(function (m) { return ids.indexOf(m) > -1; });
+        var extra = ids.filter(function (m) { return known.indexOf(m) < 0 && /vision|vl\b|-vl-|llama-4|muse|qwen3\.\d+-\d+b/i.test(m); });
+        list = known.concat(extra);
+        if (list.length) { p.setProperty('GROQ_MODELS', JSON.stringify(list)); p.setProperty('GROQ_MODEL_AT', String(Date.now())); }
+        else list = GROQ_DEFAULT_.slice();
+      }
+    } catch (e) {}
+  }
+  if (forced) list.unshift(forced);
+  return list.filter(function (m, i) { return m && list.indexOf(m) === i; });
+}
+
+function groqRead_(key, prompt, images, cache, note, tried, t0) {
+  var out = { text: '', model: '', skipped: 0 }, models = groqModels_(key);
+  for (var i = 0; i < models.length; i++) {
+    var m = models[i];
+    if (Date.now() - t0 > 30000) break;
+    if (cache.get('tfbad:groq:' + m)) { out.skipped++; continue; }
+    if (images.length > groqMaxImg_(m)) { out.skipped++; continue; }          // terlalu banyak foto untuk model ini
+    var content = [{ type: 'text', text: String(prompt || '') }];
+    images.forEach(function (im) { content.push({ type: 'image_url', image_url: { url: 'data:' + (im.mime || 'image/jpeg') + ';base64,' + im.b64 } }); });
+    var body = { model: m, temperature: 0.1, max_completion_tokens: 2000, messages: [{ role: 'user', content: content }], response_format: { type: 'json_object' } };
+    if (/qwen/i.test(m)) body.reasoning_effort = 'none';                     // tanpa "berpikir" panjang = jauh lebih cepat
+    for (var t = 0; t < 3; t++) {
+      var s = Date.now(), r = UrlFetchApp.fetch('https://api.groq.com/openai/v1/chat/completions', { method: 'post', contentType: 'application/json',
+        headers: { Authorization: 'Bearer ' + key }, payload: JSON.stringify(body), muteHttpExceptions: true });
+      var code = r.getResponseCode(), txt = r.getContentText();
+      tried.push('groq:' + m + ' ' + code + ' ' + Math.round((Date.now() - s) / 100) / 10 + 's');
+      if (code === 200) {
+        var j = JSON.parse(txt), c = j.choices && j.choices[0], ans = c && c.message ? String(c.message.content || '') : '';
+        ans = ans.replace(/<think>[\s\S]*?<\/think>/g, '').trim();
+        if (ans) { out.text = ans; out.model = m; return out; }
+        note('groq kosong'); break;
+      }
+      note('groq ' + code);
+      if (code === 400 && body.reasoning_effort && /reasoning/i.test(txt)) { delete body.reasoning_effort; continue; }
+      if (code === 400 && body.response_format && /response_format|json/i.test(txt)) { delete body.response_format; continue; }
+      if (code === 404 || (code === 400 && /model|decommission|not found|does not support|image/i.test(txt))) { cache.put('tfbad:groq:' + m, '1', 3600); PropertiesService.getScriptProperties().deleteProperty('GROQ_MODEL_AT'); break; }
+      if (code === 401 || code === 403) { note('GROQ_KEY ditolak'); return out; }
+      if (code === 413) { cache.put('tfbad:groq:' + m, '1', 300); break; }  // gambar terlalu besar
+      if (code === 429) { cache.put('tfbad:groq:' + m, '1', /day|TPD|RPD/i.test(txt) ? 3600 : 60); break; }
+      if ([500, 502, 503, 504].indexOf(code) > -1) { if (t === 0) { Utilities.sleep(800); continue; } cache.put('tfbad:groq:' + m, '1', 120); }
+      break;
+    }
+  }
+  return out;
+}
+
+/* ---------- Gemini ---------- */
+function geminiRead_(key, prompt, images, cache, note, tried, t0) {
+  var p = PropertiesService.getScriptProperties(), out = { text: '', model: '', skipped: 0 }, models = [];
+  try { models = modelList_(key); } catch (e) { note('daftar model gagal'); }
+  if (p.getProperty('GEMINI_MODEL')) models.unshift(p.getProperty('GEMINI_MODEL'));
+  models = models.filter(function (m, i) { return m && models.indexOf(m) === i; });
+  var parts = [{ text: String(prompt || '') }];
+  images.forEach(function (im) { parts.push({ inline_data: { mime_type: im.mime || 'image/jpeg', data: im.b64 } }); });
+  for (var i = 0; i < models.length; i++) {
+    var m = models[i];
+    if (Date.now() - t0 > 40000) break;
+    if (cache.get('tfbad:' + m)) { out.skipped++; continue; }
+    var cfg = /gemma/i.test(m) ? { temperature: 0.1 } : { temperature: 0.1, responseMimeType: 'application/json' };
+    var th = thinkingCfg_(m); if (th) cfg.thinkingConfig = th;                // matikan / kecilkan "berpikir" = jauh lebih cepat
+    for (var t = 0; t < 3; t++) {
+      var s = Date.now(), res = callGemini_(key, m, { contents: [{ role: 'user', parts: parts }], generationConfig: cfg });
+      tried.push('gemini:' + m + ' ' + res.code + ' ' + Math.round((Date.now() - s) / 100) / 10 + 's');
+      if (res.code === 200) {
+        var j = JSON.parse(res.text), c = j.candidates && j.candidates[0];
+        var txt = c && c.content && c.content.parts ? c.content.parts.filter(function (x) { return !x.thought; }).map(function (x) { return x.text || ''; }).join('') : '';
+        if (txt) { out.text = txt; out.model = m; return out; }
+        note('kosong'); break;
+      }
+      note(res.code);
+      if (res.code === 400 && cfg.thinkingConfig && /thinking/i.test(res.text)) { delete cfg.thinkingConfig; continue; }
+      if (res.code === 400 && cfg.responseMimeType && /mime|json/i.test(res.text)) { delete cfg.responseMimeType; continue; }   // model tanpa mode JSON
+      if (res.code === 404) { p.deleteProperty('GEMINI_MODEL_AT'); cache.put('tfbad:' + m, '1', 3600); break; }               // model sudah diganti Google
+      if (res.code === 400 || res.code === 403) { cache.put('tfbad:' + m, '1', 900); break; }
+      if (res.code === 429) { cache.put('tfbad:' + m, '1', /per ?day|perday|limit: 0/i.test(res.text) ? 3600 : 90); break; }    // kuota habis -> model lain
+      if ([500, 502, 503, 504].indexOf(res.code) > -1) { if (t === 0) { Utilities.sleep(1200); continue; } cache.put('tfbad:' + m, '1', 120); }
+      break;
+    }
+  }
+  return out;
+}
+
+/** Gemini 3.x: thinkingLevel paling rendah; Gemini 2.5 Flash: thinkingBudget 0. */
+function thinkingCfg_(m) {
+  if (/gemma/i.test(m)) return null;
+  if (/gemini-([3-9]|\d\d)/i.test(m)) return { thinkingLevel: 'minimal' };
+  if (/gemini-2\.5-flash/i.test(m)) return { thinkingBudget: 0 };
+  return null;
+}
+
+/** Info untuk Pengaturan: layanan & model yang akan dipakai. */
+function aiInfo_() {
+  var p = PropertiesService.getScriptProperties(), info = { order: String(p.getProperty('AI_ORDER') || 'groq,gemini'), groq: null, gemini: null, claude: !!p.getProperty('CLAUDE_KEY') };
+  if (p.getProperty('GROQ_KEY')) { try { info.groq = groqModels_(p.getProperty('GROQ_KEY')); } catch (e) { info.groq = ['(gagal cek: ' + e.message + ')']; } }
+  if (p.getProperty('GEMINI_KEY')) {
+    try { var g = modelList_(p.getProperty('GEMINI_KEY')); if (p.getProperty('GEMINI_MODEL')) g.unshift(p.getProperty('GEMINI_MODEL')); info.gemini = g; }
+    catch (e) { info.gemini = ['(gagal cek: ' + e.message + ')']; }
+  }
+  return info;
 }
 
 /** OCR gratis lewat Google Drive: gambar diubah jadi Google Doc sementara, teksnya diambil, lalu dihapus. */
@@ -229,13 +337,22 @@ function modelList_(key) {
 
 /** Jalankan dari editor untuk melihat kondisi tiap layanan baca foto (lihat Log eksekusi). */
 function tesBacaFoto() {
-  var p = PropertiesService.getScriptProperties(), key = p.getProperty('GEMINI_KEY');
+  var p = PropertiesService.getScriptProperties(), key = p.getProperty('GEMINI_KEY'), gk = p.getProperty('GROQ_KEY');
+  if (gk) {
+    p.deleteProperty('GROQ_MODEL_AT');
+    groqModels_(gk).forEach(function (m) {
+      var s = Date.now(), r = UrlFetchApp.fetch('https://api.groq.com/openai/v1/chat/completions', { method: 'post', contentType: 'application/json', muteHttpExceptions: true,
+        headers: { Authorization: 'Bearer ' + gk }, payload: JSON.stringify({ model: m, max_completion_tokens: 20, messages: [{ role: 'user', content: 'Balas satu kata: OK' }] }) });
+      Logger.log('GROQ ' + m + ' -> ' + r.getResponseCode() + ' (' + ((Date.now() - s) / 1000).toFixed(1) + ' detik)' + (r.getResponseCode() === 200 ? '' : ' ' + r.getContentText().replace(/\s+/g, ' ').slice(0, 160)));
+      CacheService.getScriptCache().remove('tfbad:groq:' + m);
+    });
+  } else Logger.log('GROQ_KEY belum diatur');
   if (key) {
     p.deleteProperty('GEMINI_MODEL_AT');
     modelList_(key).forEach(function (m) {
-      var r = callGemini_(key, m, { contents: [{ role: 'user', parts: [{ text: 'Balas satu kata: OK' }] }] });
+      var s = Date.now(), th = thinkingCfg_(m), r = callGemini_(key, m, { contents: [{ role: 'user', parts: [{ text: 'Balas satu kata: OK' }] }], generationConfig: th ? { thinkingConfig: th } : {} });
       var ket = r.code === 200 ? 'OK' : r.code === 429 ? 'kuota habis / terlalu sering' : r.code === 503 ? 'server Google penuh' : 'gagal';
-      Logger.log(m + ' -> ' + r.code + ' (' + ket + ')' + (r.code === 200 ? '' : ' ' + r.text.replace(/\s+/g, ' ').slice(0, 160)));
+      Logger.log('GEMINI ' + m + ' -> ' + r.code + ' (' + ket + ', ' + ((Date.now() - s) / 1000).toFixed(1) + ' detik)' + (r.code === 200 ? '' : ' ' + r.text.replace(/\s+/g, ' ').slice(0, 160)));
       CacheService.getScriptCache().remove('tfbad:' + m);
     });
   } else Logger.log('GEMINI_KEY belum diatur');
@@ -400,6 +517,8 @@ function tesSetelan() {
   ['requests', 'rekening', 'settings'].forEach(sheet_);
   var p = PropertiesService.getScriptProperties();
   Logger.log('PIN: ' + (p.getProperty('PIN') ? 'sudah diatur' : 'BELUM diatur'));
+  Logger.log('GROQ_KEY: ' + (p.getProperty('GROQ_KEY') ? 'sudah diatur' : 'BELUM diatur'));
+  if (p.getProperty('GROQ_KEY')) { p.deleteProperty('GROQ_MODEL_AT'); Logger.log('Model Groq: ' + groqModels_(p.getProperty('GROQ_KEY')).join(' → ')); }
   Logger.log('GEMINI_KEY: ' + (p.getProperty('GEMINI_KEY') ? 'sudah diatur' : 'BELUM diatur'));
   if (p.getProperty('GEMINI_KEY')) { p.deleteProperty('GEMINI_MODEL_AT'); Logger.log('Urutan model: ' + modelList_(p.getProperty('GEMINI_KEY')).join(' → ')); }
   Logger.log('Untuk cek kondisi baca foto, jalankan fungsi tesBacaFoto');

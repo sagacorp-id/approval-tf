@@ -167,6 +167,10 @@ html[data-t="dark"] .btn.s{color:#fff}
 .note.inf{background:var(--b1);color:var(--b8)}
 html[data-t="dark"] .note.inf{color:#cfe3ff}
 .note.wrn{background:rgba(180,83,9,.12);color:var(--warn)}
+.note .rinfo{margin-top:6px;padding-top:6px;border-top:1px dashed currentColor;font-size:12px;opacity:.9}
+.note .rinfo code{font-size:11.5px;background:rgba(0,0,0,.06);padding:1px 5px;border-radius:6px}
+.note .rtime{font-variant-numeric:tabular-nums}
+.aiorder{font-size:13px;margin:0;padding-left:18px}.aiorder li{margin:3px 0}.aiorder code{font-size:12px}
 /* loading dots */
 .dots{display:inline-flex;gap:4px;vertical-align:middle;margin-right:6px}
 .dots i{width:6px;height:6px;border-radius:50%;background:currentColor;animation:bounce 1s infinite}
@@ -604,6 +608,12 @@ details.old .cl{margin-top:12px}
       <div class="btns"><button class="btn p" id="saveMe">Simpan</button><button class="btn s hide" id="sendNow">✉ Kirim Laporan Bulan Ini Sekarang</button></div>
       <div class="note" id="meNote"></div>
     </div>
+    <div class="card hide" id="aiCard">
+      <h2>Baca Foto (AI)</h2>
+      <div class="hint" style="margin:-4px 0 8px">Urutan layanan & model yang dipakai membaca foto invoice. Groq dicoba pertama karena paling cepat, Gemini sebagai cadangan.</div>
+      <div id="aiInfo" class="hint">Klik tombol untuk mengecek.</div>
+      <div class="btns"><button class="btn s" id="aiCheck">🔍 Cek Model AI</button></div>
+    </div>
     <div class="card hide" id="appCard">
       <h2>Aplikasi di Perangkat Ini</h2>
       <div class="hint" style="margin:-4px 0 10px">Pasang dashboard sebagai aplikasi supaya muncul icon di desktop laptop atau layar utama HP, lalu terbuka layar penuh tanpa bilah browser.</div>
@@ -630,14 +640,14 @@ details.old .cl{margin-top:12px}
     </div>
   </section>
 </div>
-<footer class="ver"><div class="vline"><span>Dashboard Form Approval TF</span><b id="verTag">v1.2.2</b><span>Internasional Komputer Karanganyar</span></div>
+<footer class="ver"><div class="vline"><span>Dashboard Form Approval TF</span><b id="verTag">v1.3</b><span>Internasional Komputer Karanganyar</span></div>
   <div class="sig" title="SG"><span class="sgn">SG</span><svg class="swash" viewBox="0 0 120 18" preserveAspectRatio="none"><path d="M3 12 C 25 3, 55 17, 78 9 S 108 4, 117 7"/></svg></div></footer>
 <div class="toast" id="toast"></div>
 <div class="ctip" id="ctip"></div>
 <div class="modal" id="modal"><div class="mbox"><div class="mic" id="mIc"></div><h3 id="mTitle"></h3><div class="mbody" id="mBody"></div>
   <div class="btns" style="justify-content:center" id="mBtns"></div></div></div>
 
-<script src="config.js?v=20261202235851"></script>
+<script src="config.js?v=20261209170000"></script>
 <script>/* Lapisan standalone: dipakai hanya jika halaman TIDAK berjalan di dalam Claude.
    Menyediakan window.claude.use('db' | 'sample') dengan backend Google Apps Script + Google Sheet + Gemini. */
 (function(){
@@ -724,7 +734,7 @@ details.old .cl{margin-top:12px}
     opts = opts || {};
     var ims = []; for (var i=0; i<(opts.images||[]).length; i++) ims.push(await toB64(opts.images[i]));
     var j = await api('ai', { prompt:String(prompt), images:ims });
-    return { text:j.text, truncated:false };
+    return { text:j.text, truncated:false, meta:j.meta||null };
   };
   sample.limits = async function(){ return { images:true } };
 
@@ -1291,6 +1301,8 @@ function toast(m,ic){var t=$('#toast'); t.innerHTML=(ic||'✓')+' '+esc(m); t.cl
   toast._i=setTimeout(function(){t.classList.remove('on')},2300)}
 function note(id,msg,kind,html){var n=$(id); if(!msg){n.className='note';n.innerHTML='';return}
   n.className='note show '+(kind||'inf'); if(html) n.innerHTML=msg; else n.textContent=msg}
+function durasi(ms){var t=Math.max(0,Math.round(ms/1000)),m=Math.floor(t/60),d=t%60;
+  return m?m+' menit '+String(d).padStart(2,'0')+' detik':(ms<1000?'< 1 detik':d+' detik')}
 function tgl(ms){var d=new Date(ms);
   return d.toLocaleDateString('id-ID',{day:'2-digit',month:'short',year:'numeric'})+' '+d.toLocaleTimeString('id-ID',{hour:'2-digit',minute:'2-digit'})}
 function statusLabel(k){for(var i=0;i<STATUS.length;i++) if(STATUS[i][0]===k) return STATUS[i][1]; return k}
@@ -1601,7 +1613,7 @@ function applyOcr(text,why,raw){
   buildForm(); render();
   note('#readNote','<b>Mode cadangan (OCR).</b> Server AI gratis sedang penuh atau kuotanya habis'+(why?' ('+esc(why)+')':'')+', jadi foto dibaca sebagai teks saja. '+
     (got.length?'Terisi: '+esc(got.join(', '))+'. ':'Belum ada kolom yang bisa diisi otomatis. ')+
-    (raw?'':'Teks hasil baca ada di kotak teks di atas. ')+(listWarn?esc(listWarn)+' ':'')+'<b>Periksa dan lengkapi sisanya secara manual.</b>','wrn',true);
+    (raw?'':'Teks hasil baca ada di kotak teks di atas. ')+(listWarn?esc(listWarn)+' ':'')+'<b>Periksa dan lengkapi sisanya secara manual.</b>'+(applyOcr.info||''),'wrn',true);
 }
 $('#readBtn').onclick=async function(){
   var raw=$('#raw').value.trim();
@@ -1611,7 +1623,12 @@ $('#readBtn').onclick=async function(){
   if(!smp){ note('#readNote','Pembaca foto otomatis tidak aktif di tampilan ini. Isi form manual.','err'); return }
   var btn=this; btn.disabled=true; var old=btn.innerHTML;
   btn.innerHTML='<span class="dots"><i></i><i></i><i></i></span>Membaca'; drawThumbs(true);
-  note('#readNote','<span class="dots"><i></i><i></i><i></i></span>'+(window.TF_STANDALONE?'Gemini':'Claude')+' sedang membaca dokumen...','inf',true);
+  var rs=Date.now(), rtick=function(){ note('#readNote','<span class="dots"><i></i><i></i><i></i></span>AI sedang membaca dokumen... <b class="rtime">⏱ '+durasi(Date.now()-rs)+'</b>','inf',true) };
+  rtick(); var rtimer=setInterval(rtick,1000);
+  var info=function(meta){ var w=Date.now()-rs, a=[];
+    if(meta&&meta.provider) a.push('Dibaca oleh <b>'+esc(meta.provider)+'</b>'+(meta.model?' · <code>'+esc(meta.model)+'</code>':''));
+    a.push('⏱ Waktu respon <b>'+durasi(w)+'</b>'+(meta&&meta.ms!=null&&w-meta.ms>1500?' (AI '+durasi(meta.ms)+')':''));
+    return '<div class="rinfo">'+a.join(' · ')+'</div>' };
   try{
     var ks=cur.fields.filter(function(f){return f.t!==C}).map(function(f){return '"'+f.k+'" ('+f.l+')'});
     var p='Kamu membantu admin toko komputer Internasional Komputer membaca invoice / nota / tagihan / chat supplier berbahasa Indonesia untuk form "'+cur.label+'".\n'+
@@ -1627,10 +1644,11 @@ $('#readBtn').onclick=async function(){
     if(raw) p+='\n\nTEKS SUMBER:\n'+raw;
     if(imgs.length) p+='\n\n(Baca juga gambar terlampir.)';
     var opts={modelTier:'default'}; if(imgs.length&&smpImg) opts.images=imgs.slice(0,4);
-    var res=await smp(p,opts), txt=(res&&res.text)||'', m=txt.match(/\{[\s\S]*\}/);
+    var res=await smp(p,opts), txt=(res&&res.text)||'', m=txt.match(/\{[\s\S]*\}/); clearInterval(rtimer);
+    var ri=info(res&&res.meta);
     if(!m) throw new Error('jawaban tidak terbaca');
     var o=JSON.parse(m[0]), got=[], skipped=[];
-    if(o._ocr){ applyOcr(String(o._ocr),String(o._why||''),raw); btn.disabled=false; btn.innerHTML=old; drawThumbs(false); return }
+    if(o._ocr){ applyOcr.info=ri; applyOcr(String(o._ocr),String(o._why||''),raw); applyOcr.info=''; btn.disabled=false; btn.innerHTML=old; drawThumbs(false); return }
     cur.fields.forEach(function(f){ if(f.t===C) return; var v=o[f.k]; if(v==null||v==='') return;
       if(f.t===T && isOurStore(v)){ skipped.push(f.l); return; }
       if(f.k==='user' && o.rek && keyName(o.rek).indexOf(keyName(v))>-1){ skipped.push(f.l); return; }
@@ -1641,11 +1659,12 @@ $('#readBtn').onclick=async function(){
     buildForm(); render();
     if(cur.rk && !vals[cur.rk] && raw){ var hb=findBookInText(raw); if(hb){ vals[cur.rk]=hb.nama; got.push('Nama (Buku Rekening)'); rekLookup(false); buildForm(); render() } }
     var sk=skipped.length?' Dikosongkan karena berisi nama toko kami / pemilik rekening: '+skipped.join(', ')+'.':'';
-    if(got.length) note('#readNote','✓ Terisi otomatis: '+got.join(', ')+'. Mohon diperiksa sebelum dikirim.'+sk+(listWarn?' '+listWarn:''),(listWarn||sk)?'wrn':'ok');
-    else note('#readNote','Tidak ada data yang terbaca. Isi form manual.','err');
+    if(got.length) note('#readNote','✓ Terisi otomatis: '+esc(got.join(', '))+'. Mohon diperiksa sebelum dikirim.'+esc(sk+(listWarn?' '+listWarn:''))+ri,(listWarn||sk)?'wrn':'ok',true);
+    else note('#readNote','Tidak ada data yang terbaca. Isi form manual.'+ri,'err',true);
   }catch(e){
-    var c=e&&e.code;
-    note('#readNote',c==='not_granted'?'Izin baca otomatis belum diberikan. Isi form manual.':c==='rate_limited'?'Terlalu banyak permintaan, coba lagi sebentar lagi.':'Gagal membaca dokumen ('+((e&&e.message)||'error')+'). Isi form manual.','err');
+    clearInterval(rtimer); var c=e&&e.code;
+    note('#readNote',esc(c==='not_granted'?'Izin baca otomatis belum diberikan. Isi form manual.':c==='rate_limited'?'Terlalu banyak permintaan, coba lagi sebentar lagi.':'Gagal membaca dokumen ('+((e&&e.message)||'error')+'). Isi form manual.')+
+      '<div class="rinfo">⏱ Gagal setelah <b>'+durasi(Date.now()-rs)+'</b></div>','err',true);
   }
   btn.disabled=false; btn.innerHTML=old; drawThumbs(false);
 };
@@ -1965,8 +1984,14 @@ function drawChart(){
 
 /* ================= VERSI & CATATAN PEMBARUAN =================
    Tambahkan entri BARU di paling atas setiap kali ada pembaruan. */
-var APP_VERSION='1.2.2';
+var APP_VERSION='1.3';
 var CHANGELOG=[
+ {v:'1.3',tgl:'9 Desember 2026',judul:'Baca foto lebih cepat + Groq',items:[
+   ['new','Baca foto kini memakai Groq lebih dulu (jauh lebih cepat), Gemini otomatis jadi cadangan'],
+   ['up','Gemini dipercepat: mode "berpikir" dimatikan / dikecilkan saat membaca invoice'],
+   ['new','Setiap hasil baca menampilkan waktu respon (menit & detik) dan AI + model yang dipakai, termasuk saat gagal'],
+   ['new','Penghitung waktu berjalan selama AI membaca'],
+   ['new','Pengaturan: tombol Cek Model AI untuk melihat urutan layanan & versi model']]},
  {v:'1.2.2',tgl:'3 Desember 2026',judul:'Baca foto lebih tahan gangguan',items:[
    ['fix','Baca foto tidak lagi langsung gagal saat server AI gratis penuh atau kuotanya habis: otomatis pindah ke model cadangan'],
    ['new','Mode cadangan OCR: kalau semua model AI gagal, foto tetap dibaca sebagai teks dan kolom diisi sebisanya'],
@@ -2121,7 +2146,18 @@ $('#saveMe').onclick=async function(){
   if(!dbh) return note('#meNote','Nama perangkat tersimpan. Email berlaku di sesi ini saja.','inf');
   try{ await dbh.doc('settings/pic2').set(set); note('#meNote','Tersimpan. Nama perangkat: '+(me||'-')+' · penerima laporan: '+(set.emails||'-'),'ok') }catch(e){ note('#meNote','Gagal menyimpan.','err') }
 };
-if(window.TF_STANDALONE){ $('#sendNow').classList.remove('hide');
+if(window.TF_STANDALONE){ $('#aiCard').classList.remove('hide');
+  $('#aiCheck').onclick=async function(){ var b=this, s=Date.now(); b.disabled=true; b.innerHTML='<span class="spin"></span>Mengecek';
+    try{ var r=(await window.claude._call('aiInfo',{})).info||{}, li=[];
+      var nm={groq:['Groq',r.groq],gemini:['Gemini',r.gemini]};
+      String(r.order||'groq,gemini').split(/[ ,>]+/).forEach(function(k){ var x=nm[k]; if(!x) return;
+        li.push('<li><b>'+x[0]+'</b>: '+(x[1]&&x[1].length?x[1].map(function(m,i){return '<code>'+esc(m)+'</code>'+(i?'':' <i>(utama)</i>')}).join(' → '):'<span style="color:var(--bad)">API key belum diatur</span>')+'</li>') });
+      if(r.claude) li.push('<li><b>Claude</b> (berbayar): aktif sebagai cadangan</li>');
+      li.push('<li><b>OCR Google Drive</b>: jaring terakhir (teks saja)</li>');
+      $('#aiInfo').innerHTML='<ol class="aiorder">'+li.join('')+'</ol><div style="margin-top:6px">⏱ Dicek dalam '+durasi(Date.now()-s)+'</div>' }
+    catch(e){ $('#aiInfo').textContent='Gagal mengecek: '+(e.message||'error')+' (pastikan Apps Script sudah versi 1.3)' }
+    b.disabled=false; b.textContent='🔍 Cek Model AI' };
+  $('#sendNow').classList.remove('hide');
   $('#sendNow').onclick=async function(){ var b=this; b.disabled=true; b.innerHTML='<span class="spin"></span>Mengirim';
     try{ var r=await window.claude._call('sendReport',{month:rkBln||ymOf(Date.now())}); note('#meNote','✓ Laporan '+(r.label||'')+' terkirim ke '+(r.to||'')+'.','ok'); toast('Laporan terkirim','✉') }
     catch(e){ note('#meNote','Gagal mengirim: '+(e.message||'error'),'err') }
