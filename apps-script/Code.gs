@@ -13,7 +13,7 @@
  * Deploy: Terapkan > Deployment baru > Aplikasi web
  *   Jalankan sebagai: Saya | Yang memiliki akses: Siapa saja
  */
-var VERSION = '1.3.1';
+var VERSION = '1.3.3';
 var TZ = 'Asia/Jakarta';
 var DEF_EMAIL = 'internasionalkomp.karanganyar@gmail.com';
 var SHEETS = {
@@ -88,6 +88,17 @@ function loadAll_() {
   return { requests: req, rekening: rek, settings: set };
 }
 
+/** Isi 1 baris sheet -> objek data (sama dengan loadAll_). */
+function rowData_(key, r) {
+  if (key === 'requests') {
+    var d = {}; try { d = JSON.parse(r[11] || '{}'); } catch (x) {}
+    var st = STATUS_KEY[String(r[6] || '').toUpperCase().trim()]; if (st) d.status = st;
+    return d;
+  }
+  if (key === 'rekening') return { nama: up_(r[1]), bank: up_(r[2]), nomor: String(r[3] || '').replace(/[^\d]/g, ''), an: up_(r[4]), kategori: String(r[5] || 'Supplier'), updatedAt: Number(r[6]) || 0 };
+  var o = {}; try { o = JSON.parse(r[1] || '{}'); } catch (x) {} return o;
+}
+
 function toRow_(key, id, d) {
   if (key === 'requests') {
     return [id, d.no || '', d.createdAt ? new Date(d.createdAt) : '', d.typeLabel || '', d.tag || '', Number(d.nominal) || 0,
@@ -118,7 +129,7 @@ function write_(req) {
     var data = req.data || {};
     if (req.action === 'update') {
       if (row < 0) return { ok: false, error: 'Data tidak ditemukan' };
-      var cur = loadAll_()[key][id] || {};
+      var cur = rowData_(key, sh.getRange(row, 1, 1, SHEETS[key].head.length).getValues()[0]);   // cukup baca 1 baris (lebih cepat)
       for (var k in data) cur[k] = data[k];
       data = cur;
     }
@@ -277,7 +288,7 @@ function aiInfo_() {
   if (key_('GROQ')) { try { info.groq = groqModels_(key_('GROQ')); } catch (e) { info.groq = ['(gagal cek: ' + e.message + ')']; } }
   if (key_('GEMINI')) {
     try { var g = modelList_(key_('GEMINI')); if (p.getProperty('GEMINI_MODEL')) g.unshift(p.getProperty('GEMINI_MODEL')); info.gemini = g; }
-    catch (e) { info.gemini = ['(gagal cek: ' + e.message + ')']; }
+    catch (e) { info.gemini = ['(' + e.message + ')']; }
   }
   return info;
 }
@@ -323,7 +334,12 @@ function modelList_(key) {
   var p = PropertiesService.getScriptProperties(), cached = p.getProperty('GEMINI_MODELS2'), at = Number(p.getProperty('GEMINI_MODEL_AT') || 0);
   if (cached && Date.now() - at < 7 * 864e5) return JSON.parse(cached);
   var r = UrlFetchApp.fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=200&key=' + encodeURIComponent(key), { muteHttpExceptions: true });
-  if (r.getResponseCode() !== 200) throw new Error('Gagal membaca daftar model Gemini (' + r.getResponseCode() + '). Cek GEMINI_KEY.');
+  if (r.getResponseCode() !== 200) {
+    var msg = ''; try { msg = (JSON.parse(r.getContentText()).error || {}).message || ''; } catch (x) {}
+    var bad = /api key|API_KEY|expired|invalid/i.test(msg) || r.getResponseCode() === 400 || r.getResponseCode() === 403;
+    throw new Error(bad ? 'GEMINI_KEY tidak valid / sudah dihapus (' + r.getResponseCode() + ': ' + msg.slice(0, 90) + '). Buat key baru di aistudio.google.com/apikey dengan akun yang sekarang, lalu ganti nilai GEMINI_KEY.'
+                        : 'Gagal membaca daftar model Gemini (' + r.getResponseCode() + ': ' + msg.slice(0, 90) + ')');
+  }
   var all = (JSON.parse(r.getContentText()).models || []).filter(function (m) { return (m.supportedGenerationMethods || []).indexOf('generateContent') > -1; })
     .map(function (m) { return m.name.replace('models/', ''); });
   var flash = all.filter(function (n) { return /flash/i.test(n) && !/tts|image|audio|live|preview|exp|embed|thinking|latest|\d{3}$/i.test(n); });
@@ -521,9 +537,10 @@ function tesSetelan() {
   var p = PropertiesService.getScriptProperties();
   Logger.log('PIN: ' + (p.getProperty('PIN') ? 'sudah diatur' : 'BELUM diatur'));
   Logger.log('GROQ_KEY / GROQ_API_KEY: ' + (key_('GROQ') ? 'sudah diatur' : 'BELUM diatur'));
-  if (key_('GROQ')) { p.deleteProperty('GROQ_MODEL_AT'); Logger.log('Model Groq: ' + groqModels_(key_('GROQ')).join(' → ')); }
+  if (key_('GROQ')) { p.deleteProperty('GROQ_MODEL_AT'); try { Logger.log('Model Groq: ' + groqModels_(key_('GROQ')).join(' → ')); } catch (e) { Logger.log('⚠ Groq: ' + e.message); } }
   Logger.log('GEMINI_KEY: ' + (key_('GEMINI') ? 'sudah diatur' : 'BELUM diatur'));
-  if (key_('GEMINI')) { p.deleteProperty('GEMINI_MODEL_AT'); Logger.log('Urutan model: ' + modelList_(key_('GEMINI')).join(' → ')); }
+  if (key_('GEMINI')) { p.deleteProperty('GEMINI_MODEL_AT'); p.deleteProperty('GEMINI_MODELS2');
+    try { Logger.log('Urutan model Gemini: ' + modelList_(key_('GEMINI')).join(' → ')); } catch (e) { Logger.log('⚠ ' + e.message + ' (baca foto tetap jalan lewat Groq)'); } }
   Logger.log('Untuk cek kondisi baca foto, jalankan fungsi tesBacaFoto');
   Logger.log('Data: ' + JSON.stringify(Object.keys(loadAll_().requests).length) + ' request');
 }

@@ -195,7 +195,12 @@ html[data-t="dark"] .stc strong{color:#9cc7ff}
 .tg.on b{color:#fff}
 /* list */
 .row{background:var(--card);backdrop-filter:blur(12px);border:1px solid var(--line);border-radius:14px;padding:13px 15px;margin-bottom:9px;
-  box-shadow:var(--sh);animation:up .4s var(--ease) both;transition:transform .2s var(--ease)}
+  box-shadow:var(--sh);transition:transform .2s var(--ease)}
+.row.in{animation:up .4s var(--ease) both}
+.row.flash{animation:rowflash 1.1s var(--ease)}
+@keyframes rowflash{0%{box-shadow:0 0 0 3px var(--b6),var(--sh)}100%{box-shadow:0 0 0 0 transparent,var(--sh)}}
+.mini.busy{opacity:.75;pointer-events:none}
+body.settled #stats *,body.settled #rekap *,body.settled #chartCard *,body.settled .stc{animation:none!important}
 .row:hover{transform:translateY(-2px)}
 .rh{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
 .rh .no{font-size:11.5px;color:var(--ink2);font-family:ui-monospace,monospace}
@@ -640,14 +645,14 @@ details.old .cl{margin-top:12px}
     </div>
   </section>
 </div>
-<footer class="ver"><div class="vline"><span>Dashboard Form Approval TF</span><b id="verTag">v1.3.1</b><span>Internasional Komputer Karanganyar</span></div>
+<footer class="ver"><div class="vline"><span>Dashboard Form Approval TF</span><b id="verTag">v1.3.3</b><span>Internasional Komputer Karanganyar</span></div>
   <div class="sig" title="SG"><span class="sgn">SG</span><svg class="swash" viewBox="0 0 120 18" preserveAspectRatio="none"><path d="M3 12 C 25 3, 55 17, 78 9 S 108 4, 117 7"/></svg></div></footer>
 <div class="toast" id="toast"></div>
 <div class="ctip" id="ctip"></div>
 <div class="modal" id="modal"><div class="mbox"><div class="mic" id="mIc"></div><h3 id="mTitle"></h3><div class="mbody" id="mBody"></div>
   <div class="btns" style="justify-content:center" id="mBtns"></div></div></div>
 
-<script src="config.js?v=20261209173000"></script>
+<script src="config.js?v=20261223124500"></script>
 <script>/* Lapisan standalone: dipakai hanya jika halaman TIDAK berjalan di dalam Claude.
    Menyediakan window.claude.use('db' | 'sample') dengan backend Google Apps Script + Google Sheet + Gemini. */
 (function(){
@@ -655,7 +660,7 @@ details.old .cl{margin-top:12px}
   var CFG = window.TF_CONFIG || {};
   var API = CFG.api || '';
   var PIN_KEY = 'tf-pin';
-  var cache = { requests:{}, rekening:{}, settings:{} }, subs = [], loadedOnce = false, polling = null;
+  var cache = { requests:{}, rekening:{}, settings:{} }, subs = [], loadedOnce = false, polling = null, pending = {}, lastSig = '';
 
   function getPin(){ try{ return localStorage.getItem(PIN_KEY) || '' }catch(e){ return '' } }
   function setPin(p){ try{ p ? localStorage.setItem(PIN_KEY,p) : localStorage.removeItem(PIN_KEY) }catch(e){} }
@@ -676,10 +681,17 @@ details.old .cl{margin-top:12px}
       if (s.doc){ var d = cache.settings[s.doc]; s.cb({ data:function(){ return d || null }, exists: !!d }); }
       else s.cb(snap(s.col));
     }catch(e){} }); }
+  function applyW(c, w){ var col=c[w.col]||(c[w.col]={});
+    if (w.action === 'delete') delete col[w.id];
+    else if (w.action === 'update') col[w.id] = Object.assign({}, col[w.id] || {}, w.data);
+    else col[w.id] = w.data; }
   async function load(){
     var j = await api('load');
-    cache.requests = j.data.requests || {}; cache.rekening = j.data.rekening || {}; cache.settings = j.data.settings || {};
-    loadedOnce = true; notify();
+    var nc = { requests:j.data.requests || {}, rekening:j.data.rekening || {}, settings:j.data.settings || {} };
+    Object.keys(pending).forEach(function(k){ applyW(nc, pending[k]) });     // perubahan yang belum sampai server tetap dipakai
+    var sig = JSON.stringify(nc);
+    if (loadedOnce && sig === lastSig) return;                               // tidak ada yang berubah -> tidak gambar ulang
+    lastSig = sig; cache = nc; loadedOnce = true; notify();
   }
   function startPolling(){
     if (polling) return;
@@ -689,12 +701,10 @@ details.old .cl{margin-top:12px}
   }
   async function write(action, col, id, data){
     var prev = cache[col][id] ? JSON.parse(JSON.stringify(cache[col][id])) : undefined;
-    if (action === 'delete') delete cache[col][id];
-    else if (action === 'update') cache[col][id] = Object.assign({}, cache[col][id] || {}, data);
-    else cache[col][id] = data;
-    notify();
-    try { await api(action, { col:col, id:id, data:data }); }
-    catch(e){ if (prev === undefined) delete cache[col][id]; else cache[col][id] = prev; notify(); throw e; }
+    var w = { action:action, col:col, id:id, data:data }, k = col + '/' + id + '/' + Date.now() + Math.random();
+    applyW(cache, w); pending[k] = w; lastSig = ''; notify();                // tampil langsung, server menyusul
+    try { await api(action, { col:col, id:id, data:data }); delete pending[k]; }
+    catch(e){ delete pending[k]; if (prev === undefined) delete cache[col][id]; else cache[col][id] = prev; lastSig = ''; notify(); throw e; }
   }
   function docRef(col, id){
     return { set:function(d){ return write('set',col,id,d) }, update:function(d){ return write('update',col,id,d) },
@@ -1778,14 +1788,27 @@ function match(r){
   if(filt.q){var q=filt.q.toLowerCase(), hay=[r.no,r.typeLabel,r.pengaju,r.rek,String(r.nominal||''),rp(r.nominal),r.wa].join(' ').toLowerCase();
     if(hay.indexOf(q)<0) return false} return true;
 }
+/* Riwayat digambar per baris: baris yang tidak berubah dipakai ulang (tidak berkedip, scroll & "Lihat pesan" tetap) */
 function drawList(){
-  var w=$('#list'); w.innerHTML='';
-  if(!loaded){ for(var i=0;i<4;i++) w.appendChild(el('div','skel')); return }
+  var w=$('#list'), old=drawList._m||{}, next={};
+  if(!loaded){ w.innerHTML=''; drawList._m={}; for(var i=0;i<4;i++) w.appendChild(el('div','skel')); return }
   var f=rows.filter(match).sort(function(a,b){var la=lateMs(a)?1:0, lb=lateMs(b)?1:0; return lb-la || b.createdAt-a.createdAt});
-  if(!f.length){ w.appendChild(el('div','empty',rows.length?'Tidak ada yang cocok dengan filter.':'Belum ada riwayat request.')); return }
+  Array.prototype.slice.call(w.children).forEach(function(c){ if(!c.classList.contains('row')) c.remove() });
+  if(!f.length){ w.innerHTML=''; drawList._m={}; w.appendChild(el('div','empty',rows.length?'Tidak ada yang cocok dengan filter.':'Belum ada riwayat request.')); return }
   f.forEach(function(r,ix){
-    var lt=lateMs(r);
-    var d=el('div','row'+(lt?' islate':'')); d.style.animationDelay=Math.min(ix,10)*35+'ms';
+    var lt=lateMs(r), sig=JSON.stringify(r)+'|'+(lt?durStr(lt):''), o=old[r._id], node;
+    if(o&&o.sig===sig) node=o.node;
+    else { node=rowNode(r,lt);
+      if(o){ var a=o.node.querySelector('details'), b2=node.querySelector('details'); if(a&&b2) b2.open=a.open; node.classList.add('flash') }
+      else { node.classList.add('in'); if(!drawList._init) node.style.animationDelay=Math.min(ix,10)*35+'ms' } }
+    next[r._id]={sig:sig,node:node};
+    if(w.children[ix]!==node) w.insertBefore(node,w.children[ix]||null);
+  });
+  Array.prototype.slice.call(w.children).forEach(function(c){ var keep=false; for(var k in next) if(next[k].node===c){keep=true;break} if(!keep) c.remove() });
+  drawList._m=next; drawList._init=true;
+}
+function rowNode(r,lt){
+    var d=el('div','row'+(lt?' islate':''));
     var h=el('div','rh'); h.appendChild(el('span','no',r.no||'-')); var ty=el('span','ty',(r.typeLabel||'').replace('Request TF ','')); ty.setAttribute('style',jcStyle(r.type)); h.appendChild(ty);
     h.appendChild(el('span','pill '+r.status,statusLabel(r.status)));
     if(lt){ var lb=el('span','late','⏰ Terlambat '+durStr(lt)); lb.title=(r.status==='wait'?'Belum di-ACC':'Sudah ACC, belum ditransfer')+' lebih dari '+LATE_H+' jam'; h.appendChild(lb) }
@@ -1794,15 +1817,14 @@ function drawList(){
     if(r.fields&&r.fields.nota) meta.push('nota '+r.fields.nota); if(r.rek) meta.push(r.rek);
     d.appendChild(el('div','rm',meta.join('  ·  ')));
     var b=el('div','rb');
-    STATUS.forEach(function(s){var x=el('button','mini s-'+s[0]+(r.status===s[0]?' on':''),s[1]); x.onclick=function(){setStatus(r,s[0])}; b.appendChild(x)});
+    STATUS.forEach(function(s){var x=el('button','mini s-'+s[0]+(r.status===s[0]?' on':''),s[1]); x.onclick=function(){setStatus(r,s[0],x)}; b.appendChild(x)});
     var cp=el('button','mini','📋 Salin'); cp.onclick=function(){copyText(stripIK(r.wa||'')).then(function(){toast('Pesan disalin')})}; b.appendChild(cp);
     var ul=el('button','mini','↻ Pakai lagi'); ul.onclick=function(){reuse(r)}; b.appendChild(ul);
     var dl=el('button','mini del','🗑 Hapus'); dl.onclick=function(){arm(dl,'Klik lagi untuk hapus',function(){del(r,dl)})}; b.appendChild(dl);
     d.appendChild(b);
     d.appendChild(auditEl(r));
     var det=el('details','det'); det.appendChild(el('summary',null,'Lihat pesan')); det.appendChild(el('pre',null,stripIK(r.wa||''))); d.appendChild(det);
-    w.appendChild(d);
-  });
+    return d;
 }
 function arm(btn,label,fn){
   if(btn.dataset.armed){ clearTimeout(btn._t); btn.dataset.armed=''; btn.disabled=true; btn.innerHTML='<span class="spin"></span>Menghapus'; fn(btn); return }
@@ -1812,10 +1834,15 @@ function arm(btn,label,fn){
 function reuse(r){ var t=typeOf(r.type); if(!t) return; vals={}; Object.keys(r.fields||{}).forEach(function(k){vals[k]=r.fields[k]});
   delete vals.nominal; delete vals.nota; cur=null; selectType(r.type,false); document.querySelector('.tab[data-tab="buat"]').click();
   toast('Data dimuat, isi nominal & nota baru','↻') }
-async function setStatus(r,s){ if(!dbh||r.status===s) return;
+async function setStatus(r,s,btn){ if(!dbh||r.status===s) return;
   var who=await askUser(); if(!who) return;
-  var log=(r.log||[]).concat([{a:s,by:who,at:Date.now()}]);
-  try{ await dbh.collection('requests').doc(r._id).update({status:s,log:log,updatedAt:Date.now()}); toast(statusLabel(s)+' · dicatat atas nama '+who) }catch(e){ toast('Gagal ubah status','!') } }
+  var log=(r.log||[]).concat([{a:s,by:who,at:Date.now()}]), t0=Date.now();
+  if(btn) btn.classList.add('busy');
+  live('on','Menyimpan…');
+  var p=dbh.collection('requests').doc(r._id).update({status:s,log:log,updatedAt:Date.now()});   // tampilan langsung berubah
+  toast(statusLabel(s)+' · dicatat atas nama '+who);
+  try{ await p; live('on','Tersinkron · '+durasi(Date.now()-t0)) }
+  catch(e){ live('off','Gagal simpan'); toast('Gagal ubah status, dikembalikan. Cek internet.','!') } }
 /* ---- jejak audit ---- */
 var LOGNM={buat:'Dibuat',wait:'Menunggu ACC',acc:'ACC',tf:'TF',no:'Ditolak'};
 var LOGCL={buat:'var(--b6)',wait:'var(--swl)',acc:'var(--sal)',tf:'var(--stl)',no:'var(--snl)'};
@@ -1984,8 +2011,17 @@ function drawChart(){
 
 /* ================= VERSI & CATATAN PEMBARUAN =================
    Tambahkan entri BARU di paling atas setiap kali ada pembaruan. */
-var APP_VERSION='1.3.1';
+var APP_VERSION='1.3.3';
 var CHANGELOG=[
+ {v:'1.3.3',tgl:'23 Desember 2026',judul:'Pindah akun server',items:[
+   ['up','Server (Apps Script + Google Sheet) pindah ke akun Google baru'],
+   ['fix','Pesan jelas jika API key Gemini tidak valid; tes setelan tidak berhenti karena error Gemini']]},
+ {v:'1.3.2',tgl:'23 Desember 2026',judul:'Ubah status lebih cepat & mulus',items:[
+   ['fix','Ubah status (ACC, Sudah TF, Ditolak) langsung berubah tanpa efek seperti reload; daftar tidak lagi berkedip & tidak lompat ke atas'],
+   ['fix','Sinkron otomatis tiap 25 detik tidak lagi menggambar ulang halaman jika tidak ada data baru'],
+   ['fix','Status yang baru diubah tidak lagi sempat kembali ke status lama saat sinkron'],
+   ['up','Baris yang berubah diberi kilatan biru; "Lihat pesan" yang sedang terbuka tetap terbuka'],
+   ['up','Server menyimpan perubahan status lebih cepat (hanya membaca baris yang diubah)']]},
  {v:'1.3.1',tgl:'9 Desember 2026',judul:'Perbaikan API key Groq',items:[
    ['fix','API key Groq terbaca juga dengan nama properti GROQ_API_KEY (sebelumnya hanya GROQ_KEY)']]},
  {v:'1.3',tgl:'9 Desember 2026',judul:'Baca foto lebih cepat + Groq',items:[
@@ -2183,7 +2219,7 @@ var tmr=setTimeout(function(){ if(!loaded){ loaded=true; drawList(); drawBook();
   var db=null; try{ db=await claude.use('db') }catch(e){}
   if(!db){ clearTimeout(tmr); loaded=true; drawList(); drawBook(); drawStats(); drawFilters(); drawRekap(); live('off','Riwayat nonaktif'); hideSplash(); return }
   dbh=db; var got={r:false,b:false};
-  function ready(){ if(got.r&&got.b){ clearTimeout(tmr); live('on','Tersinkron'); note('#saveNote',''); if(!loaded){ loaded=true; hideSplash(); drawBook(); drawRekap(); drawList() }
+  function ready(){ if(got.r&&got.b){ clearTimeout(tmr); live('on','Tersinkron'); note('#saveNote',''); if(!loaded){ loaded=true; hideSplash(); drawBook(); drawRekap(); drawList(); setTimeout(function(){document.body.classList.add('settled')},1500) }
     if(seenVer()!==APP_VERSION) setTimeout(function(){ var lk=document.getElementById('lockScr'); if(!lk||lk.classList.contains('out')) showWhatsNew() },1200) } }
   try{ db.doc('settings/pic2').onSnapshot(function(d){ var v=d&&(d.data?d.data():d.value||d);
       if(v&&typeof v==='object'&&v.acc){ set=cleanSet(Object.assign({},DEF,v)); fillSet(); fillMe(); buildPic(); render() } },function(){}) }catch(e){}
